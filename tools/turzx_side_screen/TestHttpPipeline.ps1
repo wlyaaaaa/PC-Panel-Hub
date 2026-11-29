@@ -2,7 +2,6 @@
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$agent = Join-Path $root "metrics_agent.py"
 $exe = Join-Path $root "out\TURZX.SideScreen.exe"
 $out = Join-Path $root "out\side-screen-http-preview.png"
 
@@ -13,15 +12,40 @@ $fixtureId = [Guid]::NewGuid().ToString('N')
 $fixture = Join-Path $root "out\http-fixture-$fixtureId.py"
 $ready = Join-Path $root "out\http-ready-$fixtureId.txt"
 try {
-    # Bind port 0 in the actual server, avoiding both production endpoints and
-    # the race in selecting a free port and releasing it before process start.
+    # Bind an isolated port and publish it only after the first complete sample.
     @'
-import pathlib, sys
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from urllib.request import ProxyHandler, build_opener
+
 sys.path.insert(0, sys.argv[1])
 import metrics_agent
-server = metrics_agent.create_server("127.0.0.1", 0)
-pathlib.Path(sys.argv[2]).write_text(str(server.server_address[1]), encoding="ascii")
-server.serve_forever()
+
+with metrics_agent.create_server("127.0.0.1", 0) as server:
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    health_url = f"http://127.0.0.1:{server.server_port}/health"
+    opener = build_opener(ProxyHandler({}))
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(health_url, timeout=.5) as response:
+                if json.load(response)["sequence"] > 0:
+                    break
+        except OSError:
+            pass
+        time.sleep(.05)
+    else:
+        raise RuntimeError("Isolated metrics server never published a snapshot")
+
+    ready = Path(sys.argv[2])
+    pending = ready.with_suffix(".tmp")
+    pending.write_text(str(server.server_port), encoding="ascii")
+    pending.replace(ready)
+    serving.join()
 '@ | Set-Content -LiteralPath $fixture -Encoding UTF8
     $process = Start-Process -FilePath python -ArgumentList @(
         ('"{0}"' -f $fixture), ('"{0}"' -f $root), ('"{0}"' -f $ready)
@@ -35,6 +59,7 @@ server.serve_forever()
     }
     $port = [int](Get-Content -LiteralPath $ready -Raw)
 
+    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
     & $exe --metrics-url "http://127.0.0.1:$port/snapshot" --timeout-ms 5000 --output $out
     if ($LASTEXITCODE -ne 0) {
         throw "SideScreen exe failed with exit code $LASTEXITCODE"
@@ -52,5 +77,5 @@ finally {
         Stop-Process -Id $process.Id -Force
         $process.WaitForExit()
     }
-    Remove-Item -LiteralPath $fixture, $ready -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $fixture, $ready, ([IO.Path]::ChangeExtension($ready, '.tmp')) -Force -ErrorAction SilentlyContinue
 }
