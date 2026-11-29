@@ -45,7 +45,7 @@ If hybridRefresh Then command = command & " -HybridRefresh -PollSeconds 1"
 ' Keep recovery in the existing task launcher: Task Scheduler may record a
 ' nonzero process exit as a completed action without applying RestartOnFailure.
 ' Run waits for the sole watchdog to exit before another one can be created.
-' A normal exit (including shutdown or a duplicate owner) remains final.
+' A normal exit (including a duplicate owner) remains final.
 Do
     exitCode = shell.Run(command, 0, True)
     If exitCode = 0 Then Exit Do

@@ -1133,7 +1133,7 @@ function Assert-HS2Plan {
 }
 
 Assert-HS2Plan -State Active -OfflineClock $true -ScreenOn $true
-Assert-HS2Plan -State Sleep -OfflineClock $true -ScreenOn $false
+Assert-HS2Plan -State Sleep -OfflineClock $false -ScreenOn $false
 Assert-HS2Plan -State Shutdown -OfflineClock $false -ScreenOn $false
 
 $script:mockHS2State = @{
@@ -1302,30 +1302,25 @@ if (@($script:mockHS2Writes | Where-Object { $_ -like "SetSecondaryScreen=*" }).
 }
 $script:mockHS2EndpointAvailable = $true
 
-# Sleep/Shutdown still leave Windows display mode before turning the panel off.
-$script:mockHS2State.GetOfflineModeClock = $false
-$script:mockHS2State.GetIsScreenOn = $false
-$script:mockHS2Secondary = $true
-$script:mockHS2Writes.Clear()
-$script:mockHS2Events.Clear()
-$transitionStarted = Start-HS2MonitorModeTransition
-if (-not $transitionStarted -or $script:mockHS2Secondary) {
-    throw "HS2 Sleep must initiate the monitor-mode transition from Windows display mode."
-}
-Invoke-HS2PowerState -State Sleep -MonitorModeAlreadyRequested -SkipVerification | Out-Null
-if (($script:mockHS2Writes -join ",") -ne "SetSecondaryScreen=False,SetOfflineModeClock=True") {
-    throw "HS2 Sleep must leave Windows display mode before turning the panel off."
-}
-
-$writesAfterSleep = $script:mockHS2Writes.Count
-Invoke-HS2PowerState -State Sleep -SkipVerification | Out-Null
-if ($script:mockHS2Writes.Count -ne $writesAfterSleep) {
-    throw "Repeating HS2 Sleep must be idempotent."
-}
-
-Invoke-HS2PowerState -State Shutdown -SkipVerification | Out-Null
-if (($script:mockHS2Writes -join ",") -ne "SetSecondaryScreen=False,SetOfflineModeClock=True,SetOfflineModeClock=False") {
-    throw "HS2 Shutdown must disable the offline clock while preserving an already-off screen."
+# Suspend/Shutdown share this request and preserve the existing Windows mode.
+& {
+    function Get-HS2NativePresentDevices { if ($present) { [pscustomobject]@{ Status = "OK" } } }
+    function Get-HS2ControllerReadiness {
+        [pscustomobject]@{ Action = "Ready"; EndpointInstanceId = 'USB\VID_1A86&PID_AD23\mock' }
+    }
+    $script:mockHS2Secondary = $true
+    $script:mockHS2Writes.Clear()
+    $present = $false
+    $skipped = Invoke-HS2DisplayOff -BindingPath 'unused'
+    if ($skipped -notlike 'skipped:*' -or $script:mockHS2Writes.Count) {
+        throw "Unavailable HS2 must receive no power commands."
+    }
+    $present = $true
+    Invoke-HS2DisplayOff -BindingPath 'unused' | Out-Null
+    if (-not $script:mockHS2Secondary -or
+        ($script:mockHS2Writes -join ',') -ne 'SetOfflineModeClock=False,SetIsScreenOn=False') {
+        throw "HS2 must turn off both outputs without re-enumerating its controller."
+    }
 }
 
 $promotionNow = [DateTime]::Parse("2026-08-11T14:00:00Z").ToUniversalTime()
@@ -2326,16 +2321,10 @@ foreach ($productionPath in @($watchdog, $displayPowerPolicy, $activeRecoveryPol
     }
 }
 foreach ($pattern in @(
-    "Win32_PowerManagementEvent",
-    "Win32_ComputerShutdownEvent",
-    "TURZXSideScreenShutdown",
+    "Start-SideScreenSleepReceiver",
     "Stop-OtherWatchdogs",
     "cleared paused flag at watchdog start",
-    "EventType = 4",
-    "EventType = 7",
-    "EventType = 18",
     "MaxConsecutiveFailures",
-    "SendBlankFrame.ps1",
     "SideScreenDisplayPowerPolicy.ps1",
     "HS2ActiveRecoveryPolicy.ps1",
     "WindowsDisplayWindowPolicy.ps1",
@@ -2382,15 +2371,11 @@ foreach ($pattern in @(
     "HS2OverlayRetrySeconds = 30",
     "SetTurzxBrightness.ps1",
     "ActiveBrightness = 170",
-    "Enter-SleepDisplayState",
-    "Enter-ShutdownDisplayState",
     "Set-ActiveDisplayState",
-    "fallback=black-frame",
     "display power policy=hs2-preserve-current-mode-then-verified-secondary/turzx-brightness-123",
     "StopSideScreenStack.ps1",
     "StartSideScreenStack.ps1",
     "-Worker",
-    "QuickBlankTimeoutMs",
     "Global\TURZX.SideScreen.Watchdog",
     "duplicate watchdog",
     "HeartbeatStaleSeconds",
@@ -2400,8 +2385,6 @@ foreach ($pattern in @(
     "heartbeat unhealthy",
     "restart-on-start.flag",
     "restart request detected"
-    "Get-TurzxShutdownEventDecision"
-    "ShutdownStartupGraceSeconds"
     "HeartbeatStartupGraceSeconds = 150"
     "FailureCircuitBreakerSeconds = 30"
     "failure circuit open"
@@ -2441,19 +2424,6 @@ foreach ($pattern in @(
 if ($stopText -notmatch '(?s)if\s*\(\$IncludeWatchdog\).*?Stop-RecordedWatchdogProcess.*?Stop-MatchingProcess\s+-Reason\s+"stream-exe"') {
     throw "IncludeWatchdog must stop the verified recorded owner before stopping the stream, otherwise the old watchdog can respawn it."
 }
-foreach ($powerTransition in @(
-        [pscustomobject]@{ Function = 'Enter-SleepDisplayState'; Reason = 'suspend'; State = 'Sleep' },
-        [pscustomobject]@{ Function = 'Enter-ShutdownDisplayState'; Reason = 'shutdown'; State = 'Shutdown' }
-    )) {
-    $pattern = '(?s)function\s+{0}.*?try\s*\{{\s*Stop-Stack\s+-Reason\s+"{1}"\s*\}}\s*catch.*?Invoke-HS2PowerState\s+-State\s+{2}' -f `
-        [regex]::Escape($powerTransition.Function),
-        [regex]::Escape($powerTransition.Reason),
-        [regex]::Escape($powerTransition.State)
-    if ($watchdogText -notmatch $pattern) {
-        throw "$($powerTransition.State) must still execute the HS2 power policy when stream-stop proof fails."
-    }
-}
-
 if ($watchdogText -match '(?s)function Set-ActiveDisplayState.*?\$script:hs2DisplayStateActive\s*=\s*\$true.*?Invoke-HS2PowerState') {
     throw "HS2 Active must never be marked verified before L-Connect read-back succeeds."
 }
@@ -2911,18 +2881,6 @@ foreach ($pattern in @(
     }
 }
 
-foreach ($pattern in @(
-    'Enter-ShutdownDisplayState'
-)) {
-    if ($watchdogText -notmatch [regex]::Escape($pattern)) {
-        throw "Watchdog must enter the confirmed shutdown display state; missing: $pattern"
-    }
-}
-
-if ($watchdogText -match [regex]::Escape('Send-Blank -Reason "watchdog-exit"')) {
-    throw "Unexpected watchdog exit must not black the panel before Task Scheduler can restart it."
-}
-
 . $shutdownPolicy
 $watchdogStartedUtc = [DateTime]::Parse("2026-07-23T02:00:00Z").ToUniversalTime()
 
@@ -2966,44 +2924,6 @@ if ($serialRecoveryRetry.Action -cne "RestartEndpoint") {
     throw "TURZX endpoint recovery must retry after its bounded backoff."
 }
 
-$logoffDecision = Get-TurzxShutdownEventDecision `
-    -EventType 0 `
-    -WatchdogStartedUtc $watchdogStartedUtc `
-    -NowUtc $watchdogStartedUtc.AddMinutes(10) `
-    -StartupGraceSeconds 180
-if ($logoffDecision.Action -ne "Ignore" -or $logoffDecision.Reason -ne "logoff") {
-    throw "A logoff event must not black the panel or terminate the watchdog."
-}
-
-$startupShutdownDecision = Get-TurzxShutdownEventDecision `
-    -EventType 1 `
-    -WatchdogStartedUtc $watchdogStartedUtc `
-    -NowUtc $watchdogStartedUtc.AddSeconds(47) `
-    -StartupGraceSeconds 180
-if ($startupShutdownDecision.Action -ne "Ignore" -or $startupShutdownDecision.Reason -ne "startup-grace") {
-    throw "A shutdown-class event during startup grace must be ignored."
-}
-
-$confirmedShutdownDecision = Get-TurzxShutdownEventDecision `
-    -EventType 1 `
-    -WatchdogStartedUtc $watchdogStartedUtc `
-    -NowUtc $watchdogStartedUtc.AddMinutes(5) `
-    -StartupGraceSeconds 180
-if ($confirmedShutdownDecision.Action -ne "Shutdown" -or $confirmedShutdownDecision.Reason -ne "confirmed") {
-    throw "A type=1 event after startup grace must remain a confirmed shutdown/restart signal."
-}
-
-foreach ($invalidType in @($null, "invalid", 7)) {
-    $decision = Get-TurzxShutdownEventDecision `
-        -EventType $invalidType `
-        -WatchdogStartedUtc $watchdogStartedUtc `
-        -NowUtc $watchdogStartedUtc.AddMinutes(5) `
-        -StartupGraceSeconds 180
-    if ($decision.Action -ne "Ignore") {
-        throw "Unknown or unsupported shutdown event types must fail safe by keeping the watchdog alive."
-    }
-}
-
 function Assert-OrderAfter {
     param(
         [string]$Text,
@@ -3023,34 +2943,6 @@ function Assert-OrderAfter {
         throw $Message
     }
 }
-
-Assert-OrderAfter `
-    -Text $watchdogText `
-    -Anchor 'function Enter-SleepDisplayState' `
-    -First 'Start-HS2MonitorModeTransition' `
-    -Second 'Stop-Stack -Reason "suspend"' `
-    -Message "Suspend handling must request HS2 monitor mode before stopping the TURZX stack."
-
-Assert-OrderAfter `
-    -Text $watchdogText `
-    -Anchor 'function Enter-ShutdownDisplayState' `
-    -First 'Start-HS2MonitorModeTransition' `
-    -Second 'Stop-Stack -Reason "shutdown"' `
-    -Message "Shutdown handling must request HS2 monitor mode before stopping the TURZX stack."
-
-Assert-OrderAfter `
-    -Text $watchdogText `
-    -Anchor 'function Enter-SleepDisplayState' `
-    -First 'Stop-Stack -Reason "suspend"' `
-    -Second 'Set-TurzxPanelBrightness -Brightness 0' `
-    -Message "Suspend handling must release COM before sending the verified TURZX brightness-off command."
-
-Assert-OrderAfter `
-    -Text $watchdogText `
-    -Anchor 'function Enter-SleepDisplayState' `
-    -First 'Set-TurzxPanelBrightness -Brightness 0' `
-    -Second 'Invoke-HS2PowerState -State Sleep' `
-    -Message "Suspend handling must turn TURZX off before waiting for the slow HS2 mode re-enumeration."
 
 Assert-OrderAfter `
     -Text $watchdogText `
@@ -3139,12 +3031,12 @@ Assert-OrderAfter `
     -Text $watchdogText `
     -Anchor 'if ($eventType -eq 4)' `
     -First '$script:hs2LastResumeHandledUtc = [DateTime]::MinValue' `
-    -Second 'Enter-SleepDisplayState' `
+    -Second '$turzxSuspended = $true' `
     -Message "Suspend EventType 4 must clear the resume merge marker before the next 7/18 event."
 
 Assert-OrderAfter `
     -Text $watchdogText `
-    -Anchor 'if (-not $watchdogMutexCreated)' `
+    -Anchor 'if (-not $watchdogMutexAcquired)' `
     -First 'exit 0' `
     -Second 'Set-Content -LiteralPath $watchdogPidPath -Value $PID' `
     -Message "A duplicate watchdog must exit before the live watchdog PID file is written."

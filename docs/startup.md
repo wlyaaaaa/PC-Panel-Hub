@@ -97,17 +97,16 @@ explicit 3-second compatibility fallback and is never selected automatically.
 | Windows state | LIAN LI HS2 curved OLED | TURZX case panel |
 | --- | --- | --- |
 | Active | 保留开机已成功枚举的模式：已有 `17104897` 时原位验证 AD23+绑定并启动完整浮层；已有 `17104896` 时保持点亮，稳定 30 秒后仅一次尝试 Windows secondary-display；两者都没有时不发送模式切换 | stream running at the configured brightness (`170` by default) |
-| Suspend | monitor mode, native offline clock enabled, normal screen output off | stream stopped, verified command `123` sets brightness to `0` |
-| Shutdown/restart | monitor mode, offline clock disabled, screen output off | stream stopped, verified command `123` sets brightness to `0` |
+| Suspend | offline clock and screen output off in the current controller mode | the owned stream releases COM and command `123` sets brightness to `0` |
+| Shutdown/restart, including Windows Update restart | System shutdown script turns off the offline clock and screen output if the controller is healthy | System shutdown script sets brightness to `0` |
+| Boot, before logon | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |
 
 The ordinary-window preservation policies run independently of secondary-mode activation and overlay-process readiness once the display identities are unambiguous. Empty snapshots are safe no-ops. Native Bubbles, Emerald Veil backgrounds, physical blackout layers, instrument overlays, Wallpaper Engine and the shell are not ordinary windows and must not be moved or minimized by either VDD return or the HS2 guard. The policies preserve ordinary apps without changing display topology. The existing watchdog loads the shared policy at startup; a deployed policy revision uses one controlled restart through the existing startup entry, not an extra guard or periodic script reloader.
 
 On resume, HS2 keeps whichever valid controller mode is already present. Only a
 native controller enters the stabilization window before one Windows-secondary
 promotion; an existing verified secondary controller remains secondary.
-The TURZX brightness is restored before streaming starts. Moving HS2 out of the
-Windows display topology before suspend also keeps desktop windows from being
-stranded on the small display when the main monitor disconnects or powers down.
+The TURZX brightness is restored before streaming starts.
 
 The HS2 policy never changes the physical primary display or the Sunshine MTT1337
 virtual display mode, resolution, refresh rate, HDR, scaling, or capture target.
@@ -121,11 +120,11 @@ lead shown in the [AIO manual](https://drive.google.com/file/d/100nRyDLIbXY8mkVB
 Power the PC off and unplug it before moving an
 internal USB header; the magnetic OLED cap is the only hot-swappable part.
 
-HS2 transitions use the local L-Connect service on `127.0.0.1:11021`. The
-service can take several seconds to re-enumerate the controller while switching
-between desktop and monitor modes, so the watchdog polls for the new controller
-mode instead of assuming the switch is immediate. L-Connect failures are logged
-and isolated so they do not prevent the TURZX panel from being turned off.
+HS2 power-off uses the local L-Connect service on `127.0.0.1:11021`. It confirms
+that the existing USB binding is healthy and that L-Connect reports a single
+controller in the matching mode. The off path keeps that mode and skips devices
+that are unavailable, ambiguous, or unhealthy. It disables the offline clock
+as well as normal display output so the clock cannot light the screen in sleep.
 
 After an unclean restart, the watchdog keeps `desired active`, `native active`,
 and `secondary verified` as separate states. Native Active uses L-Connect read-back
@@ -153,19 +152,22 @@ endpoint on internal port three. Multiple or partial candidates fail closed. A
 new binding is not persisted until secondary mode returns with the AD23 composite
 and MI_00 display interface healthy on two consecutive samples.
 
-The long-running watchdog is the only resume owner. Its WMI power subscription
-coalesces suspend/resume handling with the live process and COM ownership. The
-installer no longer registers the former `TURZX SideScreen Resume` event task and
-disables an existing legacy copy during upgrade. The retained compatibility
-script is non-destructive: it cannot stop the watchdog, restart a USB device, run
-PnP, or replace a running owner; at most it asks Task Scheduler to start the main
-task when that task is absent from the running state and its registered mode still
-matches.
+The existing watchdog owns suspend and resume. Its hidden window handles Windows
+[`PBT_APMSUSPEND`](https://learn.microsoft.com/en-us/windows/win32/power/pbt-apmsuspend)
+and runs both prepared panel actions in parallel within a 1.65-second budget.
+The TURZX action stops only the owned stack and stream, then validates the
+endpoint and opens COM exclusively to write brightness `0`. The latest result
+is recorded in `tools/turzx_side_screen/out/side-screen-sleep.latest.log`. After
+the resume notifications are merged, the same watchdog restores the displays
+and normal 1 Hz streaming. Installation disables the legacy Resume task.
 
-TURZX brightness control uses the same RJCP serial path as frame streaming.
-The watchdog releases the stream's COM-port ownership before sending the power
-command. A black frame remains as an explicit fallback only when the hardware
-brightness command fails; it is not the normal sleep/shutdown path.
+Local Computer Group Policy runs the startup and shutdown commands as Local
+System, independent of the signed-in watchdog. The boot action and watchdog
+share the watchdog's existing mutex. If the boot action starts first, the
+watchdog waits for it to release the mutex before restoring brightness. If
+Windows has already started the watchdog, the boot action leaves it in control.
+A hard freeze can prevent Windows from running the shutdown action. The next
+boot can hide the stale frame once Windows and the serial driver start.
 
 Metrics startup is health-based rather than process-name-based. If an old Python
 process is still visible while its HTTP endpoint is already dead, the launcher
@@ -178,8 +180,8 @@ the watchdog proves that the previous `TURZX.SideScreen.Stream` process released
 COM, cools down, and then starts one new stack instead of exiting successfully
 and leaving the panel frozen. The scheduled task retains a long restart budget
 for an actual worker fault. Sleep and shutdown still execute the HS2 power policy
-even if old-stream exit proof or the TURZX brightness fallback fails; normal
-startup remains fail-closed and will not create a second COM writer until the old
+if opening the TURZX port or writing brightness fails. Normal startup will not
+create a second COM writer until the old
 one is gone. A failed restart attempt is returned to the long-lived watchdog as a
 contained receipt; it cannot unwind the owner loop and strand the task in Ready.
 
@@ -219,13 +221,23 @@ Install:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-startup-admin.ps1
 ```
 
-The installer runs `scripts\check-runtime.ps1` first. It will not install the startup task if the local stock TURZX runtime files are missing.
+The installer checks the runtime, registers the logon task, and installs the
+two machine scripts under
+`%SystemRoot%\System32\GroupPolicy\Machine\Scripts\TURZX.PanelPower`. Re-run
+the installer after changing the configured serial port or upgrading the power
+scripts. The directory contains `Boot.log` and `Shutdown.log` for the latest
+invocations. An `OK command=123` line confirms the host serial write. Check the
+physical panels during a Windows sleep/wake cycle and a restart to verify the
+hardware and the actual Windows triggers.
 
 Uninstall:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall-startup-admin.ps1
 ```
+
+Uninstall removes the two TURZX Group Policy entries and the logon and legacy
+resume tasks. Other local policy scripts are preserved.
 
 Check current state:
 

@@ -72,7 +72,10 @@ Register-ScheduledTask `
     -Description ("Start TURZX SideScreen from {0}" -f $Root) `
     -Force | Out-Null
 
-# Resume is owned exclusively by the long-running watchdog's WMI subscription.
+. (Join-Path $PSScriptRoot '..\tools\turzx_side_screen\PanelMachinePowerPolicy.ps1')
+Set-TurzxMachinePowerPolicy -Root $Root -Port $Port
+
+# Resume is owned exclusively by the long-running watchdog.
 # Disable the legacy event task if an older installation left it behind.  It
 # used to force-kill the watchdog and restart a USB device concurrently with
 # the main owner, which is unsafe during display/USB topology instability.
