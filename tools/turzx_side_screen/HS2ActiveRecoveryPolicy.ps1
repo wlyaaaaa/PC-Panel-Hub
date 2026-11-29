@@ -1238,6 +1238,18 @@ function Get-HS2ControllerReadiness {
         -Binding $binding `
         -Snapshot $snapshot
     if ($code10Decision.Action -ceq "FailClosed") {
+        # Only the bound display interface may fail while its controller and peers remain usable.
+        $boundPeers = @($snapshot.Devices | Where-Object {
+            $_.Present -and $_.Status -eq 'OK' -and $_.ProblemCode -eq 0 -and (
+                $_.InstanceId -eq $binding.HubInstanceId -or
+                ($_.ParentInstanceId -eq $binding.HubInstanceId -and (
+                    ($_.InstanceId -eq $binding.DisplayInstanceId -and $_.LocationInfo -like 'Port_#0002*') -or
+                    ($_.InstanceId -eq $binding.LedInstanceId -and $_.LocationInfo -like 'Port_#0003*'))))
+        } | Select-Object -ExpandProperty InstanceId -Unique)
+        $failedInterface = @($snapshot.Devices | Where-Object {
+            $_.Present -and $_.ProblemCode -eq 10 -and $_.InstanceId -eq $binding.DisplayInterfaceInstanceId -and
+            $_.ParentInstanceId -eq $binding.DisplayInstanceId
+        })
         return [pscustomobject]@{
             Action = "Wait"
             Reason = [string]$code10Decision.Reason
@@ -1245,6 +1257,7 @@ function Get-HS2ControllerReadiness {
             ResolvedHubInstanceId = $null
             RebindRequired = $false
             Code10DeviceInstanceIds = @($code10Decision.DeviceInstanceIds)
+            CanSwitchToNative = ($code10Decision.DeviceInstanceIds.Count -eq 1 -and $boundPeers.Count -eq 3 -and $failedInterface.Count -eq 1)
         }
     }
     $hubResolution = Resolve-HS2ControllerHub `

@@ -112,6 +112,8 @@ $script:vddWindowGuardLastStatus = $null
 $script:vddWindowGuardLastFailure = $null
 $script:hs2LastResumeHandledUtc = [DateTime]::MinValue
 $script:hs2Code10LastSignature = $null
+$script:hs2Code10Recovery = 'idle'
+$script:hs2Code10DeadlineUtc = [DateTime]::MinValue
 $script:wallpaperDisplayLastProbeUtc = [DateTime]::MinValue
 $script:wallpaperDisplayBaselineFingerprint = ""
 $script:wallpaperDisplayPendingFingerprint = ""
@@ -208,6 +210,30 @@ function Write-HS2Code10FailClosedWarning {
                 $deviceIds.Count)
         $script:hs2Code10LastSignature = $signature
     }
+}
+
+function Invoke-HS2Code10ModeRecovery($Readiness, [DateTime]$NowUtc) {
+    if ($script:hs2Code10Recovery -cin @('cleared','failed','finished')) { return $false }
+    if ($script:hs2Code10Recovery -ceq 'idle') {
+        if (-not $Readiness.CanSwitchToNative) { return $false }
+        $script:hs2Code10Recovery = 'waiting'
+        $script:hs2Code10DeadlineUtc = $NowUtc.AddMinutes(3)
+        Write-WatchdogLog 'HS2 bound display Code10; one native-mode recovery window opened (180s)'
+    }
+    if ($NowUtc -ge $script:hs2Code10DeadlineUtc) { return $false }
+    if ($script:hs2Code10Recovery -ceq 'waiting' -and $Readiness.CanSwitchToNative) {
+        try {
+            $controller = Get-HS2Controller -ServicePort $LConnectServicePort -RequireUnique
+            if ($controller.IsSecondaryScreen -and $controller.DevicePath -match 'VID_1A86&PID_AD23') {
+                $script:hs2Code10Recovery = 'sent'
+                $script:hs2SecondaryLastAttemptUtc = [DateTime]::MinValue
+                Write-WatchdogLog 'HS2 bound display Code10; requesting native mode once'
+                Invoke-HS2DeviceRequest -DevicePath $controller.DevicePath -Type SetSecondaryScreen `
+                    -Body $false -ServicePort $LConnectServicePort | Out-Null
+            }
+        } catch { Write-WatchdogLog "HS2 Code10 mode request/probe: $($_.Exception.Message); waiting for enumeration" }
+    }
+    return $true
 }
 
 function Resolve-WallpaperEngineControlExecutable {
@@ -743,6 +769,7 @@ function Set-HS2NativeStateFromResult {
     $wasNative = $script:hs2NativeDisplayStateActive
     $modeChanged = [int64]$Result.InitialControllerType -ne 17104896
     $script:hs2NativeDisplayStateActive = $true
+    if ($script:hs2Code10Recovery -cin @('waiting','sent')) { $script:hs2Code10Recovery = 'cleared' }
     $script:hs2DisplayStateActive = $false
     if ($ResetStabilityWindow -or -not $wasNative -or $modeChanged -or
         $script:hs2NativeStableSinceUtc -eq [DateTime]::MinValue) {
@@ -837,6 +864,7 @@ function Set-HS2VerifiedSecondaryState {
     $nowUtc = [DateTime]::UtcNow
     $script:hs2NativeDisplayStateActive = $false
     $script:hs2DisplayStateActive = $true
+    if ($script:hs2Code10Recovery -cin @('waiting','sent')) { $script:hs2Code10Recovery = 'cleared' }
     $script:hs2ActiveLastVerifiedUtc = $nowUtc
     $script:hs2ActiveConsecutiveFailures = 0
     $script:hs2SecondaryPromotionFailures = 0
@@ -1022,12 +1050,14 @@ function Invoke-HS2InitialActiveMaintenance {
     if ($controllerReadiness.Action -ne "Ready") {
         if ([string]$controllerReadiness.Reason -ceq
             "bound-lian-li-code10-fail-closed") {
+            if (Invoke-HS2Code10ModeRecovery $controllerReadiness $nowUtc) { return }
+            $script:hs2Code10Recovery = 'failed'
             Write-HS2Code10FailClosedWarning -Readiness $controllerReadiness
-            Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'code10'
         }
         else {
             $script:hs2Code10LastSignature = $null
-            if ([string]$controllerReadiness.Reason -ceq 'bound-controller-in-bootloader-mode') {
+            if ([string]$controllerReadiness.Reason -ceq 'bound-controller-in-bootloader-mode' -and
+                $script:hs2Code10Recovery -cin @('idle','finished')) {
                 Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'boot-rom'
             }
         }
@@ -1246,22 +1276,27 @@ function Invoke-HS2ActiveMaintenance {
     if (-not $script:hs2DisplayStateDesiredActive) {
         return
     }
+    if ($script:hs2Code10Recovery -cin @('waiting','sent','cleared') -and
+        [DateTime]::UtcNow -ge $script:hs2Code10DeadlineUtc) {
+        $script:hs2Code10Recovery = 'failed'
+        Write-WatchdogLog 'HS2 Code10 mode recovery expired; asking for a cold power cycle'
+    }
     if ($script:hs2DisplayStateActive) {
         Invoke-HS2SecondaryActiveMaintenance
-        return
     }
-    if (-not $script:hs2NativeDisplayStateActive) {
+    elseif (-not $script:hs2NativeDisplayStateActive) {
         Invoke-HS2InitialActiveMaintenance -Reason $Reason
-        return
     }
-
-    Invoke-HS2SecondaryPromotion -Reason $Reason
+    else { Invoke-HS2SecondaryPromotion -Reason $Reason }
+    if ($script:hs2Code10Recovery -ceq 'failed') { Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'code10' }
 }
 
 function Set-ActiveDisplayState {
     param([string]$Reason)
 
     $script:hs2DisplayStateDesiredActive = $true
+    $script:hs2Code10Recovery = 'idle'
+    $script:hs2Code10DeadlineUtc = [DateTime]::MinValue
     $script:hs2DisplayStateActive = $false
     $script:hs2NativeDisplayStateActive = $false
     $script:hs2NativeStableSinceUtc = [DateTime]::MinValue
@@ -1364,6 +1399,10 @@ function Invoke-HS2OverlayHealthCheck {
         -RetrySeconds $HS2OverlayRetrySeconds
 
     if ($decision.Action -eq "Healthy") {
+        if ($script:hs2Code10Recovery -cnotin @('idle','finished') -and
+            (Test-HS2OverlayRefreshed $hs2OverlaySnapshotPath ([DateTimeOffset]$overlayProcess.StartTime) ([DateTimeOffset]::UtcNow))) {
+            $script:hs2Code10Recovery = 'finished'
+        }
         Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'recovered' $hs2OverlaySnapshotPath $overlayProcess
         if (-not $script:hs2OverlayWasRunning) {
             Write-WatchdogLog (
