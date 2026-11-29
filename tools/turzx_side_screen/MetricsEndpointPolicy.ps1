@@ -1,5 +1,55 @@
 ﻿# Shared by metrics startup and shutdown; no service, no socket retained.
-param([switch]$RunTurzxMetricsRecoveryWorker, [int]$MetricsRecoveryParentId, [long]$MetricsRecoveryParentStartTicks)
+param([switch]$RunTurzxMetricsRecoveryWorker, [int]$MetricsRecoveryParentId, [long]$MetricsRecoveryParentStartTicks,
+    [int]$MetricsRecoveryObservedProcessId, [long]$MetricsRecoveryObservedSequence = -1, [long]$MetricsRecoveryObservedUtcTicks)
+
+$turzxMetricsStallSeconds = 30
+
+function Get-TurzxMetricsProgress {
+    param($Endpoint)
+    if (-not ('System.Net.Http.HttpClient' -as [type])) { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop }
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy = $false
+    $handler.AllowAutoRedirect = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    try {
+        $client.Timeout = [TimeSpan]::FromMilliseconds(500)
+        $client.MaxResponseContentBufferSize = 4096
+        $uri = [UriBuilder]::new('http', $Endpoint.HostName, $Endpoint.Port, 'health').Uri
+        $health = $client.GetStringAsync($uri).GetAwaiter().GetResult() | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $health) { return }
+        foreach ($name in @('service', 'status', 'process_id', 'sequence', 'sample_age_seconds')) {
+            $property = $health.PSObject.Properties[$name]
+            if ($null -eq $property -or $null -eq $property.Value) { return }
+        }
+        $processId = [int]$health.process_id
+        $sequence = [long]$health.sequence
+        $age = [double]$health.sample_age_seconds
+        if ($health.service -eq 'turzx-metrics' -and $health.status -eq 'ok' -and
+            $processId -gt 0 -and $sequence -ge 0 -and $age -ge 0 -and -not [double]::IsInfinity($age)) {
+            [pscustomobject]@{ ProcessId = $processId; Sequence = $sequence; AgeSeconds = $age }
+        }
+    }
+    catch { }
+    finally { $client.Dispose() }
+}
+
+function Test-TurzxMetricsSnapshotRecent {
+    param([string]$OutDir)
+    $reader = $null
+    try {
+        # The collector replaces this file atomically. Allow its rename during the read.
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        $reader = [IO.StreamReader]::new([IO.File]::Open((Join-Path $OutDir 'live.snapshot.json'), 'Open', 'Read', $share))
+        $record = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
+        $at = $record.at
+        $stamp = [DateTimeOffset]::MinValue
+        if ($at -is [DateTime]) { $stamp = [DateTimeOffset]$at }
+        elseif (-not [DateTimeOffset]::TryParse([string]$at, [ref]$stamp)) { return $false }
+        return ([DateTimeOffset]::UtcNow - $stamp).TotalSeconds -lt $turzxMetricsStallSeconds
+    }
+    catch { return $false }
+    finally { if ($null -ne $reader) { $reader.Dispose() } }
+}
 
 function Test-MetricsProcessActive {
  param([Parameter(Mandatory=$true)][int]$ProcessId)
@@ -135,7 +185,7 @@ function Wait-ManagedMetricsAgentExitAndPortRelease {
 }
 
 function Invoke-TurzxMetricsAgentMaintenance {
-    param([string]$SideRoot = $PSScriptRoot, [string]$PythonPath, [switch]$Restart)
+    param([string]$SideRoot = $PSScriptRoot, [string]$PythonPath, [switch]$Restart, [object]$RecoveryProbe)
 
     $outDir = (New-Item -ItemType Directory -Force -Path (Join-Path $SideRoot 'out') -ErrorAction Stop).FullName
     try {
@@ -144,22 +194,72 @@ function Invoke-TurzxMetricsAgentMaintenance {
         if (($_.Exception.GetBaseException().HResult -band 0xffff) -notin @(32, 33)) { throw }
         return [pscustomobject]@{ Process = $null; Status = 'blocked maintenance-in-progress' }
     }
-    try { Invoke-TurzxMetricsAgentMaintenanceCore -SideRoot $SideRoot -OutDir $outDir -PythonPath $PythonPath -Restart:$Restart }
+    try {
+        Invoke-TurzxMetricsAgentMaintenanceCore -SideRoot $SideRoot -OutDir $outDir -PythonPath $PythonPath -Restart:$Restart -RecoveryProbe $RecoveryProbe
+    }
     finally { $lease.Dispose() }
 }
 
-function Invoke-TurzxMetricsAgentMaintenanceCore {
-    param([string]$SideRoot, [string]$OutDir, [string]$PythonPath, [switch]$Restart)
+function Get-TurzxMetricsRecoverySkipReason {
+    param($Probe, $Candidate, $Endpoint, [string]$OutDir)
 
+    if ($Probe.UtcTicks -eq 0 -or $Candidate.CreationDate.ToUniversalTime().Ticks -gt $Probe.UtcTicks -or
+        ($Probe.ProcessId -gt 0 -and $Candidate.ProcessId -ne $Probe.ProcessId)) { return 'collector changed' }
+    if ($Probe.Sequence -lt 0 -and $Probe.UtcTicks -gt [DateTime]::UtcNow.AddSeconds(-$turzxMetricsStallSeconds).Ticks) {
+        return 'health was unavailable only briefly'
+    }
+    $owners = @(Get-NetTCPConnection -State Listen -LocalPort $Endpoint.Port -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess -Unique)
+    $ownsEndpoint = $owners.Count -eq 1 -and $owners[0] -eq $Candidate.ProcessId
+    # A stalled collector can fail before binding. An unverified, busy port still blocks recovery.
+    $unbound = $owners.Count -eq 0 -and $Probe.Sequence -lt 0 -and
+        (Test-MetricsEndpointBind -Port $Endpoint.Port -HostName $Endpoint.HostName)
+    if (-not ($ownsEndpoint -or $unbound)) { return 'collector endpoint ownership unverified' }
+
+    $progress = Get-TurzxMetricsProgress -Endpoint $Endpoint
+    if ($null -ne $progress) {
+        if ($progress.ProcessId -ne $Candidate.ProcessId) { return 'health PID changed' }
+        if ($Probe.Sequence -lt 0 -or $progress.Sequence -ne $Probe.Sequence -or
+            $progress.AgeSeconds -lt $turzxMetricsStallSeconds) { return 'collector advancing or health restored' }
+    }
+    elseif ($Probe.Sequence -ge 0 -or (Test-TurzxMetricsSnapshotRecent -OutDir $OutDir)) {
+        return 'collector stall no longer confirmed'
+    }
+}
+
+function Invoke-TurzxMetricsAgentMaintenanceCore {
+    param([string]$SideRoot, [string]$OutDir, [string]$PythonPath, [switch]$Restart, [object]$RecoveryProbe)
+
+    $pausedPath = Join-Path $OutDir 'side-screen-watchdog.paused'
+    if ($null -ne $RecoveryProbe -and (Test-Path -LiteralPath $pausedPath)) {
+        return [pscustomobject]@{ Process = $null; Status = 'skipped watchdog paused' }
+    }
     $endpoint = Get-TurzxMetricsEndpoint -ConfigPath (Join-Path $SideRoot 'config.json')
     $agent = Join-Path $SideRoot 'metrics_agent.py'
     $managed = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -OperationTimeoutSec 8 -ErrorAction Stop |
         Where-Object { Test-TurzxPythonScriptProcess -Process $_ -ScriptPath $agent })
+    if ($null -ne $RecoveryProbe) {
+        $managed = @($managed | Where-Object { Test-MetricsProcessActive -ProcessId ([int]$_.ProcessId) })
+        if ($managed.Count -gt 1) { return [pscustomobject]@{ Process = $null; Status = 'skipped multiple collectors' } }
+        $Restart = $managed.Count -eq 1
+    }
     if ($Restart) {
         foreach ($candidate in $managed) {
             $process = Get-SnapshotProcess $candidate
             if ($null -eq $process) { continue }
-            try { $process.Kill() }
+            try {
+                if ($null -ne $RecoveryProbe) {
+                    $skip = Get-TurzxMetricsRecoverySkipReason $RecoveryProbe $candidate $endpoint $OutDir
+                    if ($skip) { return [pscustomobject]@{ Process = $null; Status = "skipped $skip" } }
+                    if (Test-Path -LiteralPath $pausedPath) {
+                        return [pscustomobject]@{ Process = $null; Status = 'skipped watchdog paused' }
+                    }
+                    if ('TURZX.SideScreen.WatchdogParentLiveness' -as [type]) {
+                        [TURZX.SideScreen.WatchdogParentLiveness]::EnsureParentAlive()
+                    }
+                }
+                $process.Kill()
+            }
             catch { if (-not $process.HasExited) { throw } }
             finally { $process.Dispose() }
         }
@@ -197,6 +297,9 @@ function Invoke-TurzxMetricsAgentMaintenanceCore {
         }
     }
     $tag = '{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmssfff'), $PID
+    if ($null -ne $RecoveryProbe -and (Test-Path -LiteralPath $pausedPath)) {
+        return [pscustomobject]@{ Process = $null; Status = 'skipped watchdog paused' }
+    }
     if ('TURZX.SideScreen.WatchdogParentLiveness' -as [type]) { [TURZX.SideScreen.WatchdogParentLiveness]::EnsureParentAlive() }
     $process = Start-HiddenProcess -FilePath $PythonPath -WorkingDirectory $SideRoot `
         -ArgumentList @('-u', $agent, '--host', $endpoint.HostName, '--port', [string]$endpoint.Port) `
@@ -263,7 +366,12 @@ if ($RunTurzxMetricsRecoveryWorker) {
     try {
         . (Join-Path $PSScriptRoot 'HiddenProcessLauncher.ps1')
         [TURZX.SideScreen.WatchdogParentLiveness]::Start($MetricsRecoveryParentId, $MetricsRecoveryParentStartTicks)
-        (Invoke-TurzxMetricsAgentMaintenance -Restart).Status
+        $probe = @{
+            ProcessId = $MetricsRecoveryObservedProcessId
+            Sequence = $MetricsRecoveryObservedSequence
+            UtcTicks = $MetricsRecoveryObservedUtcTicks
+        }
+        (Invoke-TurzxMetricsAgentMaintenance -RecoveryProbe $probe).Status
     }
     catch { 'deferred: {0}' -f $_.Exception.Message }
 }

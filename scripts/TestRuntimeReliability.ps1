@@ -963,45 +963,11 @@ $freshSnapshotDecision = Get-TurzxSnapshotStaleDecision `
     -ConsecutiveFailures 4 `
     -Threshold 5
 if ($freshSnapshotDecision.IsStale -or
-    $freshSnapshotDecision.ConsecutiveFailures -ne 0 -or
-    $freshSnapshotDecision.FailureThresholdReached) {
-    throw "A fresh snapshot must clear the consecutive stale counter without recovery."
+    $freshSnapshotDecision.ConsecutiveFailures -ne 0) {
+    throw "A fresh snapshot must clear the consecutive stale counter."
 }
-$firstStaleSnapshotDecision = Get-TurzxSnapshotStaleDecision `
-    -SnapshotStatus "stale:TimeoutException" `
-    -ConsecutiveFailures 0 `
-    -Threshold 5
-if (-not $firstStaleSnapshotDecision.IsStale -or
-    $firstStaleSnapshotDecision.ConsecutiveFailures -ne 1 -or
-    $firstStaleSnapshotDecision.FailureThresholdReached) {
-    throw "One snapshot timeout must be tolerated without opening recovery."
-}
-$fourthStaleSnapshotDecision = Get-TurzxSnapshotStaleDecision `
-    -SnapshotStatus "stale:TimeoutException" `
-    -ConsecutiveFailures 3 `
-    -Threshold 5
-if ($fourthStaleSnapshotDecision.FailureThresholdReached) {
-    throw "Snapshot recovery must remain closed below its consecutive threshold."
-}
-$fifthStaleSnapshotDecision = Get-TurzxSnapshotStaleDecision `
-    -SnapshotStatus "empty:TimeoutException" `
-    -ConsecutiveFailures 4 `
-    -Threshold 5
-if (-not $fifthStaleSnapshotDecision.FailureThresholdReached -or
-    $fifthStaleSnapshotDecision.ConsecutiveFailures -ne 5) {
-    throw "A sustained empty/timeout snapshot sequence must reach the bounded recovery threshold."
-}
-foreach ($pattern in @(
-    'MaxConsecutiveSnapshotStaleHeartbeats',
-    '$snapshotStaleHeartbeats',
-    'Get-TurzxSnapshotStaleDecision',
-    'FailureThresholdReached',
-    'snapshot stale tolerated',
-    'snapshot stale threshold reached'
-)) {
-    if ($watchdogStart -notmatch [regex]::Escape($pattern)) {
-        throw "Watchdog missing bounded snapshot stale recovery contract: $pattern"
-    }
+if ((Get-TurzxSnapshotStaleDecision -SnapshotStatus 'empty:TimeoutException' -ConsecutiveFailures 4 -Threshold 5).ConsecutiveFailures -ne 5) {
+    throw 'Consecutive empty snapshots must remain available to the diagnostic log.'
 }
 
 & {
@@ -1013,7 +979,11 @@ foreach ($pattern in @(
         Where-Object { $_.Clauses[0].Item1.Extent.Text -eq '$script:childHeartbeatObserved -or (Test-TurzxChildHeartbeatStartupDeadline)' }
     $healthStep = [scriptblock]::Create('$heartbeatHealth = Get-StreamHeartbeatHealth' + "`n" +
         '$heartbeatPending = $heartbeatHealth.PSObject.Properties["Pending"] -and $heartbeatHealth.Pending' + "`n" + $healthBody.Extent.Text)
-    function Get-TurzxMonotonicMilliseconds { 0 }
+    function Get-TurzxMonotonicMilliseconds { $script:metricsClockMs }
+    function Get-TurzxMetricsEndpoint { param($ConfigPath) 'isolated metrics endpoint' }
+    function Get-TurzxMetricsProgress { param($Endpoint) $script:collectorProgress }
+    function Test-MetricsProcessActive { param($ProcessId) $script:collectorActive }
+    function Test-TurzxMetricsSnapshotRecent { param($OutDir) $script:snapshotRecent }
     function Get-StreamHeartbeatHealth { [pscustomobject]@{Healthy=$frameHealthy; SnapshotStatus=$snapshotStatus; Reason='synthetic-frame'} }
     function Start-HiddenProcess {
         param($FilePath, $ArgumentList, $RedirectStandardOutput)
@@ -1027,7 +997,10 @@ foreach ($pattern in @(
     }
     function Get-Content {param($LiteralPath, [switch]$Raw) $resultStatus}
     function Invoke-TurzxStackRestartAttempt {param($Reason, $DelaySeconds,[switch]$CheckFrameProgress) $script:stackRestarts++; [pscustomobject]@{Child=[pscustomobject]@{Id=42}} }
-    $scriptDir='unused'; $metricsRecoveryLogPath='unused.log'; $script:metricsRecoveryProcess=$null
+    $scriptDir='unused'; $outDir='unused'; $metricsRecoveryLogPath='unused.log'; $script:metricsRecoveryProcess=$null
+    $script:metricsClockMs=0; $script:metricsNextProbeMs=0; $script:metricsHealthUnavailable=$null; $script:metricsLastProcessId=0
+    $script:collectorActive=$true; $script:snapshotRecent=$true
+    $script:collectorProgress=[pscustomobject]@{ProcessId=123; Sequence=1; AgeSeconds=31}
     $script:maintenanceCalls=0; $script:stackRestarts=0; $script:childHeartbeatObserved=$true
     $HeartbeatStartupGraceSeconds=60; $MaxConsecutiveSnapshotStaleHeartbeats=5; $MaxConsecutiveHeartbeatFailures=3; $MaxConsecutiveFailures=3
     $snapshotStaleHeartbeats=4; $consecutiveFailures=1; $snapshotStatus='stale:HttpRequestException'; $frameHealthy=$true
@@ -1035,20 +1008,36 @@ foreach ($pattern in @(
         $script:metricsLastAttemptUtc=[DateTime]::UtcNow.AddSeconds(-31)
         $heartbeatFailures=2
         . $healthStep
+        if ($script:metricsRecoveryProcess -or $consecutiveFailures) { throw 'Stale renderer data must not start recovery or count as a frame failure.' }
+        Invoke-TurzxMetricsRecovery -Probe
         $worker = $script:metricsRecoveryProcess
         if ($null -eq $worker -or $worker.HasExited) { throw 'The supervisor must finish the pass while maintenance is pending.' }
         $script:metricsLastAttemptUtc=[DateTime]::UtcNow.AddSeconds(-31)
-        . $healthStep
+        Invoke-TurzxMetricsRecovery -Probe
         if ($script:metricsRecoveryProcess -ne $worker) { throw 'Pending collector maintenance must not overlap.' }
         $worker.HasExited=$true
-        Invoke-TurzxMetricsRecovery
-        . $healthStep
+        Invoke-TurzxMetricsRecovery -Probe
+        Invoke-TurzxMetricsRecovery -Probe
         if ($null -ne $script:metricsRecoveryProcess) { throw 'Cooldown must start when the worker finishes.' }
+        $script:metricsClockMs += 5000
     }
-    if ($script:maintenanceCalls -ne 4 -or $script:stackRestarts -ne 0 -or $heartbeatFailures -ne 0 -or $consecutiveFailures -ne 1) { throw 'Sustained HTTP 503 with verified frame progress must stay collector-only.' }
+    if ($script:maintenanceCalls -ne 4 -or $script:stackRestarts -ne 0 -or $heartbeatFailures -ne 0) { throw 'Collection stalls with verified frame progress must stay collector-only.' }
     $snapshotStatus='fresh'; . $healthStep
     if ($consecutiveFailures -ne 0 -or $snapshotStaleHeartbeats -ne 0) { throw 'A fresh snapshot must clear the stale sequence.' }
-    $script:metricsLastAttemptUtc=[DateTime]::UtcNow.AddSeconds(-31); Invoke-TurzxMetricsRecovery -TryRestart
+    $script:metricsLastAttemptUtc=[DateTime]::UtcNow.AddSeconds(-31)
+    $script:collectorProgress.AgeSeconds=1
+    Invoke-TurzxMetricsRecovery -Probe
+    $script:metricsClockMs += 5000
+    $script:collectorProgress=$null
+    Invoke-TurzxMetricsRecovery -Probe
+    if ($script:metricsRecoveryProcess) { throw 'Transient health unavailability must not launch recovery.' }
+    $script:metricsClockMs += 31000
+    Invoke-TurzxMetricsRecovery -Probe
+    if ($script:metricsRecoveryProcess) { throw 'A freshly published file proves progress while health is unavailable.' }
+    $script:collectorActive=$false; $script:metricsClockMs += 5000
+    Invoke-TurzxMetricsRecovery
+    if ($script:metricsRecoveryProcess) { throw 'A paused watchdog must not launch recovery.' }
+    Invoke-TurzxMetricsRecovery -Probe
     $frameHealthy=$false; $heartbeatFailures=2; . $healthStep
     if ($script:stackRestarts -ne 1 -or $null -eq $script:metricsRecoveryProcess) { throw 'Pending collector maintenance must not suppress genuine frame recovery.' }
     Stop-TurzxMetricsRecovery

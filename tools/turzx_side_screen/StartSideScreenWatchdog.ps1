@@ -136,6 +136,9 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 . (Join-Path $scriptDir 'MetricsEndpointPolicy.ps1')
 $script:metricsLastAttemptUtc = [DateTime]::MinValue
 $script:metricsRecoveryProcess = $null
+$script:metricsNextProbeMs = 0L
+$script:metricsHealthUnavailable = $null
+$script:metricsLastProcessId = 0
 $metricsRecoveryLogPath = Join-Path $outDir 'metrics-recovery.latest.log'
 
 function Write-BoundedLogLine {
@@ -1807,10 +1810,12 @@ function Stop-TurzxMetricsRecovery {
 }
 
 function Invoke-TurzxMetricsRecovery {
-    param([switch]$TryRestart)
+    param([switch]$Probe)
 
-    $elapsed = ([DateTime]::UtcNow - $script:metricsLastAttemptUtc).TotalSeconds
+    $nowUtc = [DateTime]::UtcNow
+    $elapsed = ($nowUtc - $script:metricsLastAttemptUtc).TotalSeconds
     $worker = $script:metricsRecoveryProcess
+    if (-not $Probe) { $script:metricsHealthUnavailable = $null }
     try {
         if ($null -ne $worker) {
             if ($worker.HasExited) {
@@ -1827,21 +1832,49 @@ function Invoke-TurzxMetricsRecovery {
             }
             return
         }
-        if (-not $TryRestart -or $elapsed -lt 30) { return }
+        if (-not $Probe -or $elapsed -lt 30) { return }
+        $nowMs = Get-TurzxMonotonicMilliseconds
+        if ($nowMs -lt $script:metricsNextProbeMs) { return }
+        $script:metricsNextProbeMs = $nowMs + 5000
+        $endpoint = Get-TurzxMetricsEndpoint -ConfigPath (Join-Path $scriptDir 'config.json')
+        $progress = Get-TurzxMetricsProgress -Endpoint $endpoint
+        $sequence = -1L
+        $observedTicks = 0L
+        if ($null -ne $progress) {
+            $script:metricsHealthUnavailable = $null
+            $script:metricsLastProcessId = $progress.ProcessId
+            if ($progress.AgeSeconds -lt $turzxMetricsStallSeconds) { return }
+            $sequence = $progress.Sequence
+            $observedTicks = $nowUtc.Ticks
+        }
+        elseif ($script:metricsLastProcessId -eq 0 -or (Test-MetricsProcessActive -ProcessId $script:metricsLastProcessId)) {
+            # One failed health request says nothing about sampling or process exit.
+            if ($null -eq $script:metricsHealthUnavailable) {
+                $script:metricsHealthUnavailable = @{ Ms = $nowMs; UtcTicks = $nowUtc.Ticks }
+            }
+            if ($nowMs - $script:metricsHealthUnavailable.Ms -lt $turzxMetricsStallSeconds * 1000 -or
+                (Test-TurzxMetricsSnapshotRecent -OutDir $outDir)) { return }
+            $observedTicks = $script:metricsHealthUnavailable.UtcTicks
+        }
+        # A previously reported PID that has exited yields a start-only probe (zero ticks).
+        $script:metricsHealthUnavailable = $null
         $script:metricsLastAttemptUtc = [DateTime]::UtcNow
         $parentStartTicks = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
         $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
             (Join-Path $scriptDir 'MetricsEndpointPolicy.ps1'), '-RunTurzxMetricsRecoveryWorker',
-            '-MetricsRecoveryParentId', [string]$PID, '-MetricsRecoveryParentStartTicks', [string]$parentStartTicks)
+            '-MetricsRecoveryParentId', [string]$PID, '-MetricsRecoveryParentStartTicks', [string]$parentStartTicks,
+            '-MetricsRecoveryObservedProcessId', [string]$script:metricsLastProcessId, '-MetricsRecoveryObservedSequence', [string]$sequence,
+            '-MetricsRecoveryObservedUtcTicks', [string]$observedTicks)
         $script:metricsRecoveryProcess = Start-HiddenProcess -FilePath 'powershell.exe' `
             -ArgumentList $arguments -RedirectStandardOutput $metricsRecoveryLogPath
+        $script:metricsLastProcessId = 0
     }
     catch {
         Write-WatchdogLog ("metrics recovery deferred; stream remains running: {0}" -f $_.Exception.Message)
     }
 }
 
-# Sustained snapshot failures can recycle the collector independently of frame health.
+# Keep the renderer's stale snapshot status as a diagnostic.
 function Get-TurzxSnapshotStaleDecision {
     param(
         [AllowEmptyString()][string]$SnapshotStatus,
@@ -1859,7 +1892,6 @@ function Get-TurzxSnapshotStaleDecision {
         return [pscustomobject]@{
             IsStale = $false
             ConsecutiveFailures = 0
-            FailureThresholdReached = $false
             Reason = "snapshot-fresh"
         }
     }
@@ -1868,7 +1900,6 @@ function Get-TurzxSnapshotStaleDecision {
     return [pscustomobject]@{
         IsStale = $true
         ConsecutiveFailures = $nextFailures
-        FailureThresholdReached = ($nextFailures -ge $Threshold)
         Reason = "snapshot-{0}-consecutive={1}/{2}" -f `
             $staleKind, $nextFailures, $Threshold
     }
@@ -2224,7 +2255,6 @@ try {
     }
     while ($true) {
         Start-HS2StartupWindowGuard
-        Invoke-TurzxMetricsRecovery
         $eventType = 0
         if ($sleepReceiver) {
             $eventType = $sleepReceiver.WaitForEvent($PollSeconds * 1000)
@@ -2318,6 +2348,7 @@ try {
             continue
         }
 
+        Invoke-TurzxMetricsRecovery -Probe:(-not $turzxSuspended -and -not (Test-Path -LiteralPath $pausedPath))
         Invoke-HS2ActiveMaintenance
         Invoke-HS2OverlayHealthCheck
         Invoke-HS2ExclusiveWindowProtection
@@ -2387,7 +2418,6 @@ try {
                     Write-WatchdogLog (
                         "snapshot stale threshold reached reason={0}" -f $snapshotDecision.Reason)
                 }
-                if ($snapshotDecision.FailureThresholdReached) { Invoke-TurzxMetricsRecovery -TryRestart }
                 if ($heartbeatFailures -gt 0) {
                     Write-WatchdogLog ("heartbeat recovered {0}" -f $heartbeatHealth.Reason)
                 }
@@ -2395,7 +2425,7 @@ try {
                     Write-WatchdogLog ("snapshot recovered after consecutive={0}" -f $previousSnapshotStaleHeartbeats)
                 }
                 $heartbeatFailures = 0
-                if (-not $snapshotDecision.IsStale) { $consecutiveFailures = 0 }
+                $consecutiveFailures = 0
             }
             if (-not $heartbeatHealth.Healthy) {
                 if (-not $script:childHeartbeatObserved -and $heartbeatHealth.Reason -eq "missing") {

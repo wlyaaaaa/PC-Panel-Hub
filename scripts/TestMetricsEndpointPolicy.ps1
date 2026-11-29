@@ -50,7 +50,7 @@ try {
 & {
  $recoveryRoot=Join-Path ([IO.Path]::GetTempPath()) ('turzx-metrics-'+[guid]::NewGuid().ToString('N'))
  $script:agentActive=$true; $script:portAvailable=$false; $script:launches=0; $script:stops=@()
- $created=[DateTime]::UtcNow; $script:metricsStarted=$created
+ $created=[DateTime]::UtcNow.AddMinutes(-2); $script:metricsStarted=$created
  function Get-TurzxMetricsEndpoint {param($ConfigPath) if($ConfigPath-ne(Join-Path $recoveryRoot 'config.json')){throw 'Maintenance must use its SideRoot endpoint'}; [pscustomobject]@{HostName='127.0.0.1';Port=18766} }
  function Get-CimInstance {
   [CmdletBinding()]param($ClassName,$Filter,$OperationTimeoutSec)
@@ -90,6 +90,48 @@ try {
   $started=Invoke-TurzxMetricsAgentMaintenance -SideRoot $recoveryRoot -PythonPath 'fake-python' -Restart
   if($script:launches-ne1 -or $started.Process.Id-ne789 -or $script:polls-ne3){throw 'Delayed PID exit and port release must allow replacement in the same maintenance attempt'}
   if(($script:stops -join ',')-ne'123,123'){throw 'A retry must stop only the exact collector entry point and ignore its completed PID.'}
+
+  function Get-TurzxMetricsProgress { param($Endpoint) $script:progress }
+  $script:agentActive=$true; $script:portAvailable=$false; $script:launches=0; $script:stops=@()
+  $probe=@{ ProcessId=123; Sequence=8; UtcTicks=[DateTime]::UtcNow.Ticks }
+  $script:progress=[pscustomobject]@{ ProcessId=123; Sequence=9; AgeSeconds=0.4 }
+  $result=Invoke-TurzxMetricsAgentMaintenance -SideRoot $recoveryRoot -PythonPath 'fake-python' -RecoveryProbe $probe
+  if($result.Status-notmatch '^skipped collector advancing' -or $script:stops.Count -or $script:launches){throw 'A sample published before the worker recheck must cancel recovery.'}
+  "PASS advancing skip: $($result.Status)"
+
+  $script:progress.ProcessId=456
+  $result=Invoke-TurzxMetricsAgentMaintenance -SideRoot $recoveryRoot -PythonPath 'fake-python' -RecoveryProbe $probe
+  if($result.Status-ne'skipped health PID changed' -or $script:stops.Count -or $script:launches){throw 'A mismatched service PID must block recovery.'}
+
+  $earlierProbe=@{ ProcessId=123; Sequence=8; UtcTicks=$created.AddSeconds(-1).Ticks }
+  $result=Invoke-TurzxMetricsAgentMaintenance -SideRoot $recoveryRoot -PythonPath 'fake-python' -RecoveryProbe $earlierProbe
+  if($result.Status-ne'skipped collector changed' -or $script:stops.Count -or $script:launches){throw 'A new collector with a reused PID must survive an old probe.'}
+
+  $script:progress=$null
+  $blindProbe=@{ ProcessId=123; Sequence=-1; UtcTicks=[DateTime]::UtcNow.AddSeconds(-31).Ticks }
+  @{at=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $recoveryRoot 'out/live.snapshot.json')
+  $result=Invoke-TurzxMetricsAgentMaintenance -SideRoot $recoveryRoot -PythonPath 'fake-python' -RecoveryProbe $blindProbe
+  if($result.Status-ne'skipped collector stall no longer confirmed' -or $script:stops.Count -or $script:launches){throw 'A current local snapshot must protect an agent with unavailable HTTP.'}
+  "PASS unavailable health with advancing file: $($result.Status)"
+
+  $script:progress=[pscustomobject]@{ ProcessId=123; Sequence=8; AgeSeconds=31 }
+  $script:polls=0
+  $result=Invoke-TurzxMetricsAgentMaintenance -SideRoot $recoveryRoot -PythonPath 'fake-python' -RecoveryProbe $probe
+  if($result.Process.Id-ne789 -or ($script:stops -join ',')-ne'123' -or $script:launches-ne1){throw 'An unchanged stall must replace only the verified owner.'}
+  "PASS same PID stall restart: stopped pid=$($script:stops[0]); $($result.Status)"
+
+  $script:stops=@(); $script:launches=0
+  $goneProbe=@{ ProcessId=123; Sequence=-1; UtcTicks=0L }
+  $result=Invoke-TurzxMetricsAgentMaintenance -SideRoot $recoveryRoot -PythonPath 'fake-python' -RecoveryProbe $goneProbe
+  if($result.Process.Id-ne789 -or $script:stops.Count -or $script:launches-ne1){throw 'A gone collector must start on the released port without a stop.'}
+  "PASS gone start: $($result.Status)"
+
+  $script:progress=$null; $script:agentActive=$true; $script:portAvailable=$true; $script:polls=0; $script:launches=0
+  function Get-NetTCPConnection { [CmdletBinding()]param($State,$LocalPort) }
+  @{at=[DateTime]::UtcNow.AddMinutes(-2).ToString('o')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $recoveryRoot 'out/live.snapshot.json')
+  $result=Invoke-TurzxMetricsAgentMaintenance -SideRoot $recoveryRoot -PythonPath 'fake-python' -RecoveryProbe $blindProbe
+  if($result.Process.Id-ne789 -or ($script:stops -join ',')-ne'123' -or $script:launches-ne1){throw 'The exact stalled collector can be recovered when health and the listener are both gone.'}
+  "PASS prolonged unavailable health and expired file: stopped pid=$($script:stops[0]); $($result.Status)"
  } finally { if(Test-Path -LiteralPath $recoveryRoot){Remove-Item -LiteralPath $recoveryRoot -Recurse -Force} }
 }
 'Endpoint regression passed: kernel completion, exclusive bind and independent collector recovery.'
