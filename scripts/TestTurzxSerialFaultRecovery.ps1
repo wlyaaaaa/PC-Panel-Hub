@@ -46,6 +46,7 @@ function Start-HiddenProcess {
 $heartbeatPaths = @(Join-Path $PSScriptRoot ('.serial-replay-' + [Guid]::NewGuid().ToString('N')))
 $childPidPath = "$($heartbeatPaths[0]).pid"; $stackScript = 'synthetic-stack.ps1'; $HybridRefresh = [switch]$true
 $stackStdoutPath = "$($heartbeatPaths[0]).stages"; $pausedPath = "$($heartbeatPaths[0]).paused"
+$sleepReceiver = $null
 $turzxSuspended = $script:turzxForceRestart = $false; $script:frameDuringDelay = 0; $FailureCircuitBreakerSeconds = 30
 $HeartbeatMaxSendMs = 10000; $HeartbeatMaxElapsedMs = 12000; $HeartbeatMaxPeriodMs = 15000
 $MaxConsecutiveHeartbeatFailures = 1; $MaxConsecutiveSnapshotStaleHeartbeats = 5
