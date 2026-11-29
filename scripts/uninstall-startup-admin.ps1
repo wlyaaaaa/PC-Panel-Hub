@@ -9,6 +9,9 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'Elevation.ps1')
 if (-not (Test-ProjectAdministrator)) { Invoke-ProjectElevated (New-ProjectInvocation $PSCommandPath $PSBoundParameters); exit $LASTEXITCODE }
 
+. (Join-Path $PSScriptRoot '..\tools\turzx_side_screen\PanelMachinePowerPolicy.ps1')
+Set-TurzxMachinePowerPolicy -Uninstall
+
 foreach ($name in @($TaskName, $ResumeTaskName)) {
     $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     if ($existing) {

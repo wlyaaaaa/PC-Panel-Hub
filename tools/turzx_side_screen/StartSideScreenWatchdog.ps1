@@ -14,14 +14,12 @@
     [ValidateRange(5, 120)][int]$StopStackTimeoutSeconds = 120,
     [ValidateRange(1, 30)][int]$StopProcessSnapshotTimeoutSeconds = 8,
     [int]$ResumeDelaySeconds = 8,
-    [int]$QuickBlankTimeoutMs = 2500,
     [int]$PollSeconds = 2,
     [int]$HeartbeatStaleSeconds = 15,
     [ValidateRange(3000, 60000)][int]$HeartbeatMaxSendMs = 10000,
     [ValidateRange(3000, 120000)][int]$HeartbeatMaxElapsedMs = 12000,
     [ValidateRange(3000, 120000)][int]$HeartbeatMaxPeriodMs = 15000,
     [int]$HeartbeatStartupGraceSeconds = 150,
-    [int]$ShutdownStartupGraceSeconds = 180,
     [int]$MaxConsecutiveHeartbeatFailures = 3,
     [ValidateRange(2, 20)][int]$MaxConsecutiveSnapshotStaleHeartbeats = 5,
     [int]$MaxConsecutiveFailures = 3,
@@ -57,6 +55,7 @@ $Port = Get-TurzxConfiguredPort -Root $Root -Port $Port
 $Root = (Resolve-Path -LiteralPath $Root).Path
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $scriptDir "HiddenProcessLauncher.ps1")
+. (Join-Path $scriptDir "SideScreenSleepPolicy.ps1")
 $outDir = Join-Path $scriptDir "out"
 $logPath = Join-Path $outDir "side-screen-watchdog.log"
 $hs2UsbTopologyBindingPath = Join-Path $outDir "hs2-usb-topology-binding.json"
@@ -73,17 +72,14 @@ $stackStdoutPath = Join-Path $outDir "side-screen-stack.stdout.log"
 $restartFlag = Join-Path $outDir "restart-on-start.flag"
 $stackScript = Join-Path $scriptDir "StartSideScreenStack.ps1"
 $stopScript = Join-Path $scriptDir "StopSideScreenStack.ps1"
-$blankScript = Join-Path $scriptDir "SendBlankFrame.ps1"
 $brightnessScript = Join-Path $scriptDir "SetTurzxBrightness.ps1"
-$shutdownPolicy = Join-Path $scriptDir "SideScreenWatchdogPolicy.ps1"
 $displayPowerPolicy = Join-Path $scriptDir "SideScreenDisplayPowerPolicy.ps1"
 $activeRecoveryPolicy = Join-Path $scriptDir "HS2ActiveRecoveryPolicy.ps1"
 $windowPreservationPolicy = Join-Path $scriptDir "WindowsDisplayWindowPolicy.ps1"
 $overlayWatchdogPolicy = Join-Path $scriptDir "HS2OverlayWatchdogPolicy.ps1"
 $startupWindowGuardScript = Join-Path $scriptDir "Invoke-HS2StartupWindowGuard.ps1"
 $startupWindowGuardErrorPath = Join-Path $outDir "hs2-startup-window-guard.stderr.log"
-$powerSourceId = "TURZXSideScreenPower"
-$shutdownSourceId = "TURZXSideScreenShutdown"
+$sleepReceiver = $null
 $watchdogStartedUtc = [DateTime]::UtcNow
 $script:hs2OverlayLastAttemptUtc = [DateTime]::MinValue
 $script:hs2OverlayWasRunning = $false
@@ -129,7 +125,7 @@ $script:startupWindowGuardProcess = $null
 $script:startupWindowGuardErrorTask = $null
 
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-. $shutdownPolicy
+. (Join-Path $scriptDir "SideScreenWatchdogPolicy.ps1")
 . $displayPowerPolicy
 . $activeRecoveryPolicy
 . $windowPreservationPolicy
@@ -456,7 +452,7 @@ function Stop-Stack {
     )
     if ($KeepMetrics) { $stopArguments += "-KeepMetrics" }
     $ready = $permit = $stopProcess = $null
-    $timeoutSeconds = if ($Reason -in @('suspend', 'shutdown')) { [Math]::Min(30, $StopStackTimeoutSeconds) } else { $StopStackTimeoutSeconds }
+    $timeoutSeconds = $StopStackTimeoutSeconds
     $limitMs = $timeoutSeconds * 1000
     try {
         if ($CheckFrameProgress) {
@@ -1620,86 +1616,6 @@ function Stop-HS2StartupWindowGuard {
     $script:startupWindowGuardProcess = $null
 }
 
-function Enter-SleepDisplayState {
-    $script:hs2DisplayStateDesiredActive = $false
-    $script:hs2DisplayStateActive = $false
-    $hs2TransitionStarted = $false
-    try {
-        $hs2TransitionStarted = Start-HS2MonitorModeTransition -ServicePort $LConnectServicePort
-        Write-WatchdogLog ("HS2 monitor-mode transition requested state=Sleep started={0}" -f $hs2TransitionStarted)
-    }
-    catch {
-        Write-WatchdogLog ("HS2 monitor-mode request state=Sleep failed: {0}" -f $_.Exception.Message)
-    }
-
-    try {
-        Stop-Stack -Reason "suspend"
-    }
-    catch {
-        Write-WatchdogLog ("TURZX stop proof failed reason=suspend; continuing HS2 power policy: {0}" -f $_.Exception.Message)
-    }
-    try {
-        if (-not (Set-TurzxPanelBrightness -Brightness 0)) {
-            Write-WatchdogLog "TURZX power-off reason=suspend fallback=black-frame"
-            Send-Blank -Reason "power-off-fallback/suspend" -TimeoutMs $QuickBlankTimeoutMs
-        }
-    }
-    catch {
-        Write-WatchdogLog ("TURZX power-off reason=suspend failed; continuing HS2 power policy: {0}" -f $_.Exception.Message)
-    }
-
-    try {
-        Invoke-HS2PowerState -State Sleep `
-            -ServicePort $LConnectServicePort `
-            -MonitorModeAlreadyRequested:$hs2TransitionStarted `
-            -SkipVerification | Out-Null
-        Write-WatchdogLog "HS2 power state=Sleep offline-clock=true screen-on=false"
-    }
-    catch {
-        Write-WatchdogLog ("HS2 power state=Sleep failed: {0}" -f $_.Exception.Message)
-    }
-}
-
-function Enter-ShutdownDisplayState {
-    $script:hs2DisplayStateDesiredActive = $false
-    $script:hs2DisplayStateActive = $false
-    $hs2TransitionStarted = $false
-    try {
-        $hs2TransitionStarted = Start-HS2MonitorModeTransition -ServicePort $LConnectServicePort
-        Write-WatchdogLog ("HS2 monitor-mode transition requested state=Shutdown started={0}" -f $hs2TransitionStarted)
-    }
-    catch {
-        Write-WatchdogLog ("HS2 monitor-mode request state=Shutdown failed: {0}" -f $_.Exception.Message)
-    }
-
-    try {
-        Stop-Stack -Reason "shutdown"
-    }
-    catch {
-        Write-WatchdogLog ("TURZX stop proof failed reason=shutdown; continuing HS2 power policy: {0}" -f $_.Exception.Message)
-    }
-    try {
-        if (-not (Set-TurzxPanelBrightness -Brightness 0)) {
-            Write-WatchdogLog "TURZX power-off reason=shutdown fallback=black-frame"
-            Send-Blank -Reason "power-off-fallback/shutdown" -TimeoutMs $QuickBlankTimeoutMs
-        }
-    }
-    catch {
-        Write-WatchdogLog ("TURZX power-off reason=shutdown failed; continuing HS2 power policy: {0}" -f $_.Exception.Message)
-    }
-
-    try {
-        Invoke-HS2PowerState -State Shutdown `
-            -ServicePort $LConnectServicePort `
-            -MonitorModeAlreadyRequested:$hs2TransitionStarted `
-            -SkipVerification | Out-Null
-        Write-WatchdogLog "HS2 power state=Shutdown offline-clock=false screen-on=false"
-    }
-    catch {
-        Write-WatchdogLog ("HS2 power state=Shutdown failed: {0}" -f $_.Exception.Message)
-    }
-}
-
 function Get-TurzxMonotonicMilliseconds {
     # Environment.TickCount64 is unavailable in Windows PowerShell 5.1 on
     # this host, while the scheduled watchdog intentionally runs there.
@@ -1784,12 +1700,6 @@ function Start-Stack {
             if ((Stop-Stack -Reason ("pre-start/{0}" -f $Reason) -KeepMetrics:$keepMetrics `
                     -CheckFrameProgress:$CheckFrameProgress) -eq 'Recovered') { return }
         }
-        if (-not (Set-TurzxPanelBrightness -Brightness $ActiveBrightness)) {
-            Write-WatchdogLog ("TURZX brightness restore failed reason={0}; starting stream for recovery" -f $Reason)
-        }
-    }
-    foreach ($candidatePath in $heartbeatPaths) {
-        Remove-Item -LiteralPath $candidatePath -Force -ErrorAction SilentlyContinue
     }
     Write-WatchdogLog ("start stack reason={0} root={1} port={2} interval={3} hybrid={4} streamOnly={5}" -f `
         $Reason, $Root, $Port, $IntervalMs, $HybridRefresh.IsPresent, $StreamOnly.IsPresent)
@@ -1815,8 +1725,22 @@ function Start-Stack {
         $arguments += "-HybridRefresh"
     }
     if ($StreamOnly) { $arguments += "-StreamOnly" }
-    $stackStartedUtc = [DateTime]::UtcNow
-    $process = Start-HiddenProcess -FilePath "powershell.exe" -ArgumentList $arguments
+    # Gate the actual launch and its brightness restore with the suspend worker.
+    if ($sleepReceiver) { [Threading.Monitor]::Enter($sleepReceiver.StackGate) }
+    try {
+        if ($sleepReceiver -and $sleepReceiver.Suspending) { return }
+        if (-not $StreamOnly -and -not (Set-TurzxPanelBrightness -Brightness $ActiveBrightness)) {
+            Write-WatchdogLog ("TURZX brightness restore failed reason={0}; starting stream for recovery" -f $Reason)
+        }
+        if ($sleepReceiver -and $sleepReceiver.Suspending) { return }
+        foreach ($candidatePath in $heartbeatPaths) {
+            Remove-Item -LiteralPath $candidatePath -Force -ErrorAction SilentlyContinue
+        }
+        $stackStartedUtc = [DateTime]::UtcNow
+        $process = Start-HiddenProcess -FilePath "powershell.exe" -ArgumentList $arguments
+        if ($sleepReceiver) { $sleepReceiver.StackProcess = $process }
+    }
+    finally { if ($sleepReceiver) { [Threading.Monitor]::Exit($sleepReceiver.StackGate) } }
     $script:turzxStackStartedUtc = $stackStartedUtc
     $script:turzxForceRestart = $false
     try { Set-Content -LiteralPath $childPidPath -Value $process.Id -Encoding ASCII }
@@ -2176,20 +2100,6 @@ function Test-TurzxStreamRecovered {
             -not $script:childHeartbeatObserved -and -not (Test-TurzxChildHeartbeatStartupDeadline)))
 }
 
-function Send-Blank {
-    param(
-        [string]$Reason,
-        [int]$TimeoutMs = 15000
-    )
-    Write-WatchdogLog ("send blank reason={0} timeoutMs={1}" -f $Reason, $TimeoutMs)
-    try {
-        powershell -NoProfile -ExecutionPolicy Bypass -File $blankScript -Root $Root -Port $Port -TimeoutMs $TimeoutMs | Out-Null
-    }
-    catch {
-        Write-WatchdogLog ("blank failed: {0}" -f $_.Exception.Message)
-    }
-}
-
 function Stop-OtherWatchdogs {
     param([string]$Reason)
 
@@ -2212,17 +2122,19 @@ function Stop-OtherWatchdogs {
 }
 
 $watchdogMutexName = "Global\TURZX.SideScreen.Watchdog"
-$watchdogMutexCreated = $false
+$watchdogMutexAcquired = $false
 $watchdogMutex = $null
 try {
-    $watchdogMutex = New-Object System.Threading.Mutex($true, $watchdogMutexName, [ref]$watchdogMutexCreated)
+    $watchdogMutex = [Threading.Mutex]::new($false, $watchdogMutexName)
+    try { $watchdogMutexAcquired = $watchdogMutex.WaitOne(12000) }
+    catch [Threading.AbandonedMutexException] { $watchdogMutexAcquired = $true }
 }
 catch {
     Write-WatchdogLog ("failed to create watchdog mutex: {0}" -f $_.Exception.Message)
     exit 1
 }
 
-if (-not $watchdogMutexCreated) {
+if (-not $watchdogMutexAcquired) {
     Write-WatchdogLog "duplicate watchdog detected; keeping existing instance"
     $watchdogMutex.Dispose()
     exit 0
@@ -2244,27 +2156,21 @@ catch {
     Write-WatchdogLog ("watchdog priority warning: {0}" -f $_.Exception.Message)
 }
 
-foreach ($eventSourceId in @($powerSourceId, $shutdownSourceId)) {
-    Get-EventSubscriber -SourceIdentifier $eventSourceId -ErrorAction SilentlyContinue |
-        Unregister-Event -ErrorAction SilentlyContinue
-    Get-Event -SourceIdentifier $eventSourceId -ErrorAction SilentlyContinue |
-        Remove-Event -ErrorAction SilentlyContinue
-}
-
 Stop-OtherWatchdogs -Reason "watchdog-start"
 Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue
 Write-WatchdogLog "cleared paused flag at watchdog start"
-Write-WatchdogLog "TURZX heartbeat policy=frame-progress staleSeconds=$HeartbeatStaleSeconds overruns=diagnostic read-busy=deferred stopRecheck=after-snapshot stopTimeoutSeconds=$StopStackTimeoutSeconds powerStopTimeoutSeconds=$([Math]::Min(30, $StopStackTimeoutSeconds))"
+Write-WatchdogLog "TURZX heartbeat policy=frame-progress staleSeconds=$HeartbeatStaleSeconds overruns=diagnostic read-busy=deferred stopRecheck=after-snapshot stopTimeoutSeconds=$StopStackTimeoutSeconds"
 Write-WatchdogLog "TURZX serial fault recovery policy=serial-fault-heartbeat-v1 restart=stream-only"
 
-$powerSubscription = $null
-$shutdownSubscription = $null
 if (-not $NoPowerEvents) {
-    $powerQuery = "SELECT * FROM Win32_PowerManagementEvent WHERE EventType = 4 OR EventType = 7 OR EventType = 18"
-    $powerSubscription = Register-WmiEvent -Query $powerQuery -SourceIdentifier $powerSourceId
-    Write-WatchdogLog "registered Win32_PowerManagementEvent watcher: EventType = 4 suspend, EventType = 7 resume, EventType = 18 automatic resume"
-    $shutdownSubscription = Register-WmiEvent -Query "SELECT * FROM Win32_ComputerShutdownEvent" -SourceIdentifier $shutdownSourceId
-    Write-WatchdogLog "registered Win32_ComputerShutdownEvent watcher for shutdown/restart blanking"
+    try {
+        $sleepReceiver = Start-SideScreenSleepReceiver -Side $scriptDir -Root $Root -Port $Port `
+            -ServicePort $LConnectServicePort -BindingPath $hs2UsbTopologyBindingPath
+        Write-WatchdogLog "registered native WM_POWERBROADCAST window for suspend/resume"
+    }
+    catch {
+        Write-WatchdogLog ("native suspend/resume window unavailable: {0}" -f $_.Exception.Message)
+    }
 }
 Write-WatchdogLog ("display power policy=hs2-preserve-current-mode-then-verified-secondary/turzx-brightness-123 activeBrightness={0} lconnectPort={1}" -f `
     $ActiveBrightness, $LConnectServicePort)
@@ -2311,97 +2217,75 @@ try {
     while ($true) {
         Start-HS2StartupWindowGuard
         Invoke-TurzxMetricsRecovery
-        $event = $null
-        if (-not $NoPowerEvents) {
-            $event = Wait-Event -Timeout $PollSeconds
+        $eventType = 0
+        if ($sleepReceiver) {
+            $eventType = $sleepReceiver.WaitForEvent($PollSeconds * 1000)
         }
         else {
             Start-Sleep -Seconds $PollSeconds
         }
 
-        if ($event) {
+        if ($eventType) {
             try {
-                if ($event.SourceIdentifier -eq $powerSourceId) {
-                    $eventType = [int]$event.SourceEventArgs.NewEvent.EventType
-                    Write-WatchdogLog ("power event type={0}" -f $eventType)
-                    if ($eventType -eq 4) {
-                        # A new suspend starts a new power epoch.  Do not let a
-                        # resume handled just before this suspend suppress the
-                        # next real resume as though it were the duplicate
-                        # 7/18 notification from the earlier epoch.
-                        $script:hs2LastResumeHandledUtc = [DateTime]::MinValue
-                        $turzxSuspended = $true
-                        Enter-SleepDisplayState
-                        $child = Set-TurzxChildHeartbeatStartupWindow -Child $null
+                Write-WatchdogLog ("power event type={0}" -f $eventType)
+                if ($eventType -eq 4) {
+                    # A new suspend starts a new power epoch.  Do not let a
+                    # resume handled just before this suspend suppress the
+                    # next real resume as though it were the duplicate
+                    # 7/18 notification from the earlier epoch.
+                    $script:hs2LastResumeHandledUtc = [DateTime]::MinValue
+                    $turzxSuspended = $true
+                    $script:hs2DisplayStateDesiredActive = $false
+                    $script:hs2DisplayStateActive = $false
+                    $child = Set-TurzxChildHeartbeatStartupWindow -Child $null
+                    $heartbeatFailures = 0
+                    $snapshotStaleHeartbeats = 0
+                }
+                elseif ($eventType -eq 7 -or $eventType -eq 18) {
+                    $resumeNowUtc = [DateTime]::UtcNow
+                    $resumeDecision = Get-HS2ResumeEventDecision `
+                        -EventType $eventType `
+                        -LastHandledUtc $script:hs2LastResumeHandledUtc `
+                        -NowUtc $resumeNowUtc `
+                        -MergeSeconds 30
+                    if ($resumeDecision.Action -eq "Ignore") {
+                        Write-WatchdogLog (
+                            "duplicate resume event type={0} ignored mergeRemainingSeconds={1:N0}" -f `
+                                $eventType,
+                                $resumeDecision.RetryAfterSeconds)
+                    }
+                    else {
+                        $script:hs2LastResumeHandledUtc = $resumeNowUtc
+                        $turzxSuspended = $false
+                        $script:turzxForceRestart = $true
+                        $consecutiveFailures = 0
+                        Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue
+                        try {
+                            Stop-Stack -Reason "resume"
+                        }
+                        catch {
+                            Write-WatchdogLog ("resume stop proof deferred type={0} error={1}; watchdog remains active" -f `
+                                $_.Exception.GetType().FullName, $_.Exception.Message)
+                            $child = Set-TurzxChildHeartbeatStartupWindow -Child $null
+                            continue
+                        }
+                        Start-Sleep -Seconds $ResumeDelaySeconds
+                        Set-ActiveDisplayState -Reason ("resume-event-{0}" -f $eventType)
+                        $resumeAttempt = Invoke-TurzxStackRestartAttempt -Reason ("resume-event-{0}" -f $eventType) -StopProven
+                        $child = Set-TurzxChildHeartbeatStartupWindow -Child $resumeAttempt.Child
+                        if (-not $resumeAttempt.Succeeded) { $consecutiveFailures++ }
                         $heartbeatFailures = 0
                         $snapshotStaleHeartbeats = 0
                     }
-                    elseif ($eventType -eq 7 -or $eventType -eq 18) {
-                        $resumeNowUtc = [DateTime]::UtcNow
-                        $resumeDecision = Get-HS2ResumeEventDecision `
-                            -EventType $eventType `
-                            -LastHandledUtc $script:hs2LastResumeHandledUtc `
-                            -NowUtc $resumeNowUtc `
-                            -MergeSeconds 30
-                        if ($resumeDecision.Action -eq "Ignore") {
-                            Write-WatchdogLog (
-                                "duplicate resume event type={0} ignored mergeRemainingSeconds={1:N0}" -f `
-                                    $eventType,
-                                    $resumeDecision.RetryAfterSeconds)
-                        }
-                        else {
-                            $script:hs2LastResumeHandledUtc = $resumeNowUtc
-                            $turzxSuspended = $false
-                            $script:turzxForceRestart = $true
-                            $consecutiveFailures = 0
-                            Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue
-                            try {
-                                Stop-Stack -Reason "resume"
-                            }
-                            catch {
-                                Write-WatchdogLog ("resume stop proof deferred type={0} error={1}; watchdog remains active" -f `
-                                    $_.Exception.GetType().FullName, $_.Exception.Message)
-                                $child = Set-TurzxChildHeartbeatStartupWindow -Child $null
-                                continue
-                            }
-                            Start-Sleep -Seconds $ResumeDelaySeconds
-                            Set-ActiveDisplayState -Reason ("resume-event-{0}" -f $eventType)
-                            $resumeAttempt = Invoke-TurzxStackRestartAttempt -Reason ("resume-event-{0}" -f $eventType) -StopProven
-                            $child = Set-TurzxChildHeartbeatStartupWindow -Child $resumeAttempt.Child
-                            if (-not $resumeAttempt.Succeeded) { $consecutiveFailures++ }
-                            $heartbeatFailures = 0
-                            $snapshotStaleHeartbeats = 0
-                        }
-                    }
-                }
-                elseif ($event.SourceIdentifier -eq $shutdownSourceId) {
-                    $typeProperty = $event.SourceEventArgs.NewEvent.PSObject.Properties["Type"]
-                    $shutdownEventType = if ($null -ne $typeProperty) { $typeProperty.Value } else { $null }
-                    $shutdownDecision = Get-TurzxShutdownEventDecision `
-                        -EventType $shutdownEventType `
-                        -WatchdogStartedUtc $watchdogStartedUtc `
-                        -NowUtc ([DateTime]::UtcNow) `
-                        -StartupGraceSeconds $ShutdownStartupGraceSeconds
-                    Write-WatchdogLog ("computer shutdown event type={0} action={1} reason={2} watchdogAgeSeconds={3:N1}" -f `
-                        $shutdownDecision.Type, $shutdownDecision.Action, $shutdownDecision.Reason, $shutdownDecision.AgeSeconds)
-                    if ($shutdownDecision.Action -eq "Shutdown") {
-                        Enter-ShutdownDisplayState
-                        break
-                    }
-                }
-                else {
-                    Write-WatchdogLog ("ignored event source={0}" -f $event.SourceIdentifier)
                 }
             }
             catch {
                 Write-WatchdogLog ("power event handling deferred type={0} error={1}; watchdog remains active" -f `
                     $_.Exception.GetType().FullName, $_.Exception.Message)
             }
-            finally {
-                Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction SilentlyContinue
-            }
         }
 
+        if ($turzxSuspended -or ($sleepReceiver -and $sleepReceiver.Suspending)) { continue }
         $claimedRestartRequest = Claim-TurzxRestartRequest -Path $restartFlag
         if ($null -ne $claimedRestartRequest) {
             Write-WatchdogLog "restart request detected; recycling stack through active watchdog"
@@ -2432,7 +2316,6 @@ try {
         Invoke-VddWindowReturnProtection
         Invoke-WallpaperEngineDisplayRecovery
 
-        if ($turzxSuspended) { continue }
         if ($script:turzxSerialFaultRetryUtc -gt [DateTime]::UtcNow) { continue }
         $heartbeatHealth = Get-TurzxWatchdogHeartbeat
         if ($null -ne $child -or $script:childHeartbeatObserved) {
@@ -2545,12 +2428,7 @@ try {
 finally {
     Stop-HS2StartupWindowGuard
     Stop-WatchdogParentLivenessGuard
-    foreach ($eventSourceId in @($powerSourceId, $shutdownSourceId)) {
-        Get-EventSubscriber -SourceIdentifier $eventSourceId -ErrorAction SilentlyContinue |
-            Unregister-Event -ErrorAction SilentlyContinue
-        Get-Event -SourceIdentifier $eventSourceId -ErrorAction SilentlyContinue |
-            Remove-Event -ErrorAction SilentlyContinue
-    }
+    if ($sleepReceiver) { $sleepReceiver.Stop() }
     try {
         Stop-Stack -Reason "watchdog-exit"
     }

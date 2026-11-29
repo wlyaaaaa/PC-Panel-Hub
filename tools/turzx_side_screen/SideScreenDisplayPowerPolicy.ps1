@@ -12,11 +12,7 @@ function Get-HS2PowerStatePlan {
             [pscustomobject]@{ Type = "SetOfflineModeClock"; ReadType = "GetOfflineModeClock"; Value = $true }
             [pscustomobject]@{ Type = "SetIsScreenOn"; ReadType = "GetIsScreenOn"; Value = $true }
         }
-        "Sleep" {
-            [pscustomobject]@{ Type = "SetOfflineModeClock"; ReadType = "GetOfflineModeClock"; Value = $true }
-            [pscustomobject]@{ Type = "SetIsScreenOn"; ReadType = "GetIsScreenOn"; Value = $false }
-        }
-        "Shutdown" {
+        { $_ -in "Sleep", "Shutdown" } {
             [pscustomobject]@{ Type = "SetOfflineModeClock"; ReadType = "GetOfflineModeClock"; Value = $false }
             [pscustomobject]@{ Type = "SetIsScreenOn"; ReadType = "GetIsScreenOn"; Value = $false }
         }
@@ -104,23 +100,26 @@ function Get-HS2ResumeEventDecision {
 function Get-HS2Controller {
     param(
         [ValidateRange(1, 65535)][int]$ServicePort = 11021,
-        [ValidateRange(1, 10)][int]$TimeoutSec = 2
+        [ValidateRange(1, 10)][int]$TimeoutSec = 2,
+        [switch]$RequireUnique
     )
 
     $uri = "http://127.0.0.1:{0}/?action=SyncControllerList" -f $ServicePort
     $controllers = Invoke-RestMethod -Method Post -Uri $uri -TimeoutSec $TimeoutSec
-    foreach ($property in $controllers.PSObject.Properties) {
+    $available = @(foreach ($property in $controllers.PSObject.Properties) {
         $controllerType = [int64]$property.Value
         if ($controllerType -eq 17104896 -or $controllerType -eq 17104897) {
-            return [pscustomobject]@{
+            [pscustomobject]@{
                 DevicePath = [string]$property.Name
                 ControllerType = $controllerType
                 IsSecondaryScreen = ($controllerType -eq 17104897)
             }
         }
-    }
+    })
 
-    throw "L-Connect did not report an HS2 OLED Curve controller."
+    if ($available.Count -eq 0) { throw "L-Connect did not report an HS2 OLED Curve controller." }
+    if ($RequireUnique -and $available.Count -ne 1) { throw "L-Connect reported multiple HS2 controllers." }
+    return $available[0]
 }
 
 function Wait-HS2ControllerMode {
@@ -175,24 +174,36 @@ function Set-HS2SecondaryScreenMode {
         -TimeoutSec $TimeoutSec
 }
 
-function Start-HS2MonitorModeTransition {
+function Invoke-HS2DisplayOff {
     param(
+        [Parameter(Mandatory = $true)][string]$BindingPath,
         [ValidateRange(1, 65535)][int]$ServicePort = 11021,
-        [ValidateRange(1, 10)][int]$TimeoutSec = 2
+        [ValidateRange(1, 10)][int]$TimeoutSec = 1
     )
 
-    $controller = Get-HS2Controller -ServicePort $ServicePort -TimeoutSec $TimeoutSec
-    if (-not $controller.IsSecondaryScreen) {
-        return $false
+    # A controller listed by L-Connect can remain visible despite a bound USB
+    # device having Code 10. Use the existing native presence/health probe and
+    # skip a problem or missing binding without the slower recovery probe.
+    $devices = @(Get-HS2NativePresentDevices -InstancePatterns @(
+        "USB\VID_1A86&PID_8091\*", "USB\VID_0416&PID_8051\*",
+        "USB\VID_1A86&PID_AD23&MI_00\*", "USB\VID_1A86&PID_AD23\*",
+        "USB\VID_1CBE&PID_A068\*", "USB\VID_A108&PID_EAEF\*"))
+    if ($devices.Count -eq 0 -or $null -eq $devices[0]) { return "skipped: no healthy HS2 USB snapshot" }
+    $readiness = Get-HS2ControllerReadiness -BindingPath $BindingPath -Snapshot ([pscustomobject]@{ Devices = $devices })
+    if ($readiness.Action -ne "Ready") { return "skipped: $($readiness.Reason)" }
+    $controller = Get-HS2Controller -ServicePort $ServicePort -TimeoutSec $TimeoutSec -RequireUnique
+    $secondary = $readiness.EndpointInstanceId -like 'USB\VID_1A86&PID_AD23\*'
+    if ($controller.IsSecondaryScreen -ne $secondary) {
+        return "skipped: L-Connect mode does not match the healthy HS2 endpoint"
     }
 
-    Invoke-HS2DeviceRequest `
-        -DevicePath $controller.DevicePath `
-        -Type "SetSecondaryScreen" `
-        -Body $false `
-        -ServicePort $ServicePort `
-        -TimeoutSec $TimeoutSec | Out-Null
-    return $true
+    # Keep the current controller mode. Switching it can reset power settings
+    # and re-enumeration does not fit the system's suspend notification window.
+    $request = @{ DevicePath = $controller.DevicePath; ServicePort = $ServicePort; TimeoutSec = $TimeoutSec }
+    $clock, $screen = Get-HS2PowerStatePlan -State Shutdown
+    try { Invoke-HS2DeviceRequest @request -Type $clock.Type -Body $clock.Value | Out-Null }
+    finally { Invoke-HS2DeviceRequest @request -Type $screen.Type -Body $screen.Value | Out-Null }
+    return "OK offline-clock=false screen-on=false mode=preserved"
 }
 
 function Invoke-HS2DeviceRequest {
@@ -227,12 +238,11 @@ function Invoke-HS2DeviceRequest {
 function Invoke-HS2PowerState {
     param(
         [Parameter(Mandatory = $true)]
-        [ValidateSet("Active", "Sleep", "Shutdown")]
+        [ValidateSet("Active")]
         [string]$State,
         [ValidateRange(1, 65535)][int]$ServicePort = 11021,
         [ValidateRange(1, 10)][int]$TimeoutSec = 2,
         [ValidateRange(1, 30)][int]$ModeSwitchTimeoutSec = 20,
-        [switch]$MonitorModeAlreadyRequested,
         [switch]$EnableSecondaryScreen,
         [switch]$SkipVerification,
         [switch]$DryRun
@@ -248,33 +258,14 @@ function Invoke-HS2PowerState {
         }
     }
 
-    if ($MonitorModeAlreadyRequested -and $State -eq "Active") {
-        throw "MonitorModeAlreadyRequested is only valid for Sleep or Shutdown."
-    }
-
-    $controller = if ($MonitorModeAlreadyRequested) {
-        Wait-HS2ControllerMode `
-            -SecondaryScreen $false `
-            -ServicePort $ServicePort `
-            -TimeoutSec $ModeSwitchTimeoutSec
-    }
-    else {
-        Get-HS2Controller -ServicePort $ServicePort -TimeoutSec $TimeoutSec
-    }
+    $controller = Get-HS2Controller -ServicePort $ServicePort -TimeoutSec $TimeoutSec
     $changedOperations = New-Object "System.Collections.Generic.List[string]"
-    $initialControllerType = if ($MonitorModeAlreadyRequested) { 17104897 } else { $controller.ControllerType }
-    if ($MonitorModeAlreadyRequested) {
-        [void]$changedOperations.Add("SetSecondaryScreen(false)")
-    }
+    $initialControllerType = $controller.ControllerType
     # Active is deliberately tri-state.  With no override, preserve whichever
     # controller mode survived firmware/boot enumeration.  An explicit false
     # is the only path that demotes to native mode; an explicit true is the
     # only path that promotes into the Windows secondary-display topology.
-    # Sleep and shutdown still target native mode before applying their plan.
-    $secondaryModePolicy = if ($State -ne "Active") {
-        "Native"
-    }
-    elseif (-not $PSBoundParameters.ContainsKey("EnableSecondaryScreen")) {
+    $secondaryModePolicy = if (-not $PSBoundParameters.ContainsKey("EnableSecondaryScreen")) {
         "Preserve"
     }
     elseif ([bool]$EnableSecondaryScreen) {
