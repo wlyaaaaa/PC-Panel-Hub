@@ -72,6 +72,8 @@ public sealed record OverlayRequest(
     bool IsActive,
     OverlayVisualData? Visual = null)
 {
+    public DateTimeOffset? ValidUntil { get; init; }
+
     public static OverlayRequest Active(
         string eventId,
         OverlayKind kind,

@@ -59,6 +59,8 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $outDir = Join-Path $scriptDir "out"
 $logPath = Join-Path $outDir "side-screen-watchdog.log"
 $hs2UsbTopologyBindingPath = Join-Path $outDir "hs2-usb-topology-binding.json"
+$hs2OwnerActionStatePath = Join-Path $outDir 'hs2-owner-action.json'
+$hs2OverlaySnapshotPath = Join-Path $env:LOCALAPPDATA 'Packages\CA842C44-3611-4D66-BE9F-5B383BFCEE75_e7nve0azs1zfw\LocalState\live.snapshot.json'
 $childPidPath = Join-Path $outDir "side-screen-stack-child.pid"
 $watchdogPidPath = Join-Path $outDir "side-screen-watchdog.pid"
 $pausedPath = Join-Path $outDir "side-screen-watchdog.paused"
@@ -130,6 +132,7 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 . $activeRecoveryPolicy
 . $windowPreservationPolicy
 . $overlayWatchdogPolicy
+. (Join-Path $scriptDir 'HS2OwnerAction.ps1')
 . (Join-Path $scriptDir 'MetricsEndpointPolicy.ps1')
 $script:metricsLastAttemptUtc = [DateTime]::MinValue
 $script:metricsRecoveryProcess = $null
@@ -1017,9 +1020,13 @@ function Invoke-HS2InitialActiveMaintenance {
         if ([string]$controllerReadiness.Reason -ceq
             "bound-lian-li-code10-fail-closed") {
             Write-HS2Code10FailClosedWarning -Readiness $controllerReadiness
+            Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'code10'
         }
         else {
             $script:hs2Code10LastSignature = $null
+            if ([string]$controllerReadiness.Reason -ceq 'bound-controller-in-bootloader-mode') {
+                Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'boot-rom'
+            }
         }
         $script:hs2NativeDisplayStateActive = $false
         $script:hs2DisplayStateActive = $false
@@ -1354,6 +1361,7 @@ function Invoke-HS2OverlayHealthCheck {
         -RetrySeconds $HS2OverlayRetrySeconds
 
     if ($decision.Action -eq "Healthy") {
+        Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'recovered' $hs2OverlaySnapshotPath $overlayProcess
         if (-not $script:hs2OverlayWasRunning) {
             Write-WatchdogLog (
                 "HS2 overlay healthy pid={0} session={1}" -f `
