@@ -7,6 +7,28 @@ try {
         'TURZX.SideScreen.Renderer.cs', 'TURZX.SideScreen.TurzxHelperSender.cs', 'TURZX.SideScreen.Stream.cs')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $fixture
     }
+    $frameworkCsc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    $selectedCsc = Get-Command csc -ErrorAction SilentlyContinue
+    if (!$selectedCsc -or !$selectedCsc.Source -or $selectedCsc.Source -ieq $frameworkCsc) {
+        $buildProbe = @('-NoProfile', '-File', (Join-Path $fixture 'StartVideoStream.ps1'), '-Root', $fixture,
+            '-Sample', '-DryRun', '-Frames', '1', '-PreviewIntervalSeconds', '0')
+        function Assert-StreamBuildStage([string]$Stage) {
+            $output = & powershell @buildProbe
+            $completed = @($output | Where-Object { $_ -match '^stage=csc-(compile|reuse)-done ' })
+            if ($LASTEXITCODE -ne 0 -or $completed.Count -ne 1 -or $completed[0] -notlike "stage=$Stage *") {
+                throw "Expected $Stage after a successful dry run: $output"
+            }
+            $completed[0]
+        }
+        Assert-StreamBuildStage 'csc-compile-done'
+        Assert-StreamBuildStage 'csc-reuse-done'
+        $source = Join-Path $fixture 'SnapshotModels.cs'
+        Add-Content -LiteralPath $source -Value '// invalidate the build'
+        Assert-StreamBuildStage 'csc-compile-done'
+        [IO.File]::AppendAllText((Join-Path $fixture 'out\TURZX.SideScreen.Stream.exe'), 'damaged cache')
+        Assert-StreamBuildStage 'csc-compile-done'
+        'PASS dry-run launcher: compiled, reused, rebuilt after source change, rebuilt damaged executable'
+    }
     @'
 param($EvidencePath, $NotBefore)
 @{evidence=$EvidencePath;not_before=$NotBefore} | ConvertTo-Json | Set-Content (Join-Path $PSScriptRoot 'published.json')

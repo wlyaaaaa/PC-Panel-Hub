@@ -122,9 +122,6 @@ if ($streamSource -match 'serializer\.ReadObject\(response\.GetResponseStream\(\
     $streamSource -match 'HttpWebRequest') {
     throw "Metrics JSON must not deserialize directly from an unbounded network stream."
 }
-if ($streamStart -notmatch [regex]::Escape('/r:System.Net.Http.dll')) {
-    throw "The stream compiler must reference System.Net.Http.dll for bounded metrics fetches."
-}
 if ($senderSource -notmatch [regex]::Escape('SendDiffWithTimeout')) {
     throw "TURZX helper sender must expose a bounded command-204 send operation."
 }

@@ -103,24 +103,34 @@ function Test-MetricsEndpointReady {
 }
 
 Write-StreamStartupStage 'csc-select-start'
+$frameworkDir = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319"
+$frameworkCsc = Join-Path $frameworkDir 'csc.exe'
 $cscCommand = Get-Command csc -ErrorAction SilentlyContinue
 $cscPath = $null
 if ($null -ne $cscCommand) {
     $cscPath = $cscCommand.Source
 }
-if ([string]::IsNullOrWhiteSpace($cscPath)) {
-    $frameworkCsc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-    if (Test-Path $frameworkCsc) {
-        $cscPath = $frameworkCsc
-    }
+if ([string]::IsNullOrWhiteSpace($cscPath) -and (Test-Path -LiteralPath $frameworkCsc)) {
+    $cscPath = $frameworkCsc
 }
 if ([string]::IsNullOrWhiteSpace($cscPath)) {
     throw "csc.exe not found."
 }
 Write-StreamStartupStage 'csc-select-done'
 
-if (!$hasExplicitExecutablePath -and (Get-Process "TURZX.SideScreen.Stream*" -ErrorAction SilentlyContinue)) {
-    $exePath = Join-Path $outDir ("TURZX.SideScreen.Stream.{0}.exe" -f $PID)
+$usePrimaryOutput = !$hasExplicitExecutablePath
+if ($usePrimaryOutput -and [IO.File]::Exists($exePath) -and
+    (Get-Process 'TURZX.SideScreen.Stream' -ErrorAction SilentlyContinue)) {
+    try {
+        # An elevated stream's process path is unavailable to ordinary dry runs.
+        # Check whether this exact file is in use instead of guessing from its name.
+        $probe = [IO.File]::Open($exePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $probe.Dispose()
+    }
+    catch [IO.IOException], [UnauthorizedAccessException] {
+        $exePath = Join-Path $outDir ("TURZX.SideScreen.Stream.{0}.exe" -f $PID)
+        $usePrimaryOutput = $false
+    }
 }
 
 $sources = @(
@@ -129,12 +139,71 @@ $sources = @(
     (Join-Path $scriptDir "TURZX.SideScreen.TurzxHelperSender.cs"),
     (Join-Path $scriptDir "TURZX.SideScreen.Stream.cs")
 )
+$compileOptions = @('/nologo', '/codepage:65001', '/utf8output', '/target:exe')
+$references = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Net.Http.dll', 'System.Runtime.Serialization.dll', 'System.Xml.dll')
+$useFrameworkCompiler = $cscPath -ieq $frameworkCsc
+if ($useFrameworkCompiler) {
+    # Eliminate implicit references from csc.rsp and the compiler's search path.
+    $compileOptions += @('/noconfig', '/nostdlib+')
+    $references = @((@('mscorlib.dll') + $references) | ForEach-Object { Join-Path $frameworkDir $_ })
+}
+$compileOptions += @($references | ForEach-Object { '/r:' + $_ })
+$cacheBuild = $usePrimaryOutput -and $useFrameworkCompiler
+$reusable = $false
+if ($cacheBuild) {
+    $stampPath = "$exePath.build"
+    $buildInputs = @($cscPath) + $references + $sources
+    $compilerConfig = "$cscPath.config"
+    if (Test-Path -LiteralPath $compilerConfig -PathType Leaf) { $buildInputs += $compilerConfig }
+    $getBuildKey = {
+        $hashes = @(Get-FileHash -LiteralPath $buildInputs | ForEach-Object { '{0} {1}' -f $_.Hash, $_.Path })
+        return (($compileOptions + $hashes) -join [char]10)
+    }
+    $buildKey = & $getBuildKey
+    if ((Test-Path -LiteralPath $stampPath -PathType Leaf) -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        try {
+            $artifactHash = (Get-FileHash -LiteralPath $exePath).Hash
+            $reusable = [IO.File]::ReadAllText($stampPath) -ceq ($artifactHash + [char]10 + $buildKey)
+        }
+        catch {
+            # A missing, unreadable, or incomplete cache entry is a build miss.
+        }
+    }
+}
 
-Write-StreamStartupStage 'csc-compile-start'
-& $cscPath /nologo /codepage:65001 /utf8output /target:exe /out:$exePath /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Net.Http.dll /r:System.Runtime.Serialization.dll $sources
-Write-StreamStartupStage 'csc-compile-done'
-if ($LASTEXITCODE -ne 0) {
-    throw "csc failed with exit code $LASTEXITCODE"
+if ($reusable) {
+    Write-StreamStartupStage 'csc-reuse-done'
+}
+else {
+    $buildDir = $null
+    $buildPath = $exePath
+    try {
+        if ($cacheBuild) {
+            $buildDir = Join-Path $outDir ('build-' + $PID)
+            $buildPath = Join-Path $buildDir ([IO.Path]::GetFileName($exePath))
+            [IO.Directory]::CreateDirectory($buildDir) | Out-Null
+        }
+        Write-StreamStartupStage 'csc-compile-start'
+        & $cscPath @compileOptions "/out:$buildPath" $sources
+        if ($LASTEXITCODE -ne 0) {
+            throw "csc failed with exit code $LASTEXITCODE"
+        }
+        if ($cacheBuild) {
+            if ((& $getBuildKey) -cne $buildKey) { throw 'Stream build inputs changed during compilation.' }
+            $artifactHash = (Get-FileHash -LiteralPath $buildPath).Hash
+            if ([IO.File]::Exists($exePath)) { [IO.File]::Replace($buildPath, $exePath, [NullString]::Value) }
+            else { [IO.File]::Move($buildPath, $exePath) }
+            try { [IO.File]::WriteAllText($stampPath, ($artifactHash + [char]10 + $buildKey)) }
+            catch { Write-Warning "Stream build reuse unavailable: $($_.Exception.Message)" }
+        }
+        Write-StreamStartupStage 'csc-compile-done'
+    }
+    finally {
+        if ($buildDir) {
+            Remove-Item -LiteralPath $buildPath -Force -ErrorAction SilentlyContinue
+            try { [IO.Directory]::Delete($buildDir) } catch [IO.IOException] { }
+        }
+    }
 }
 
 $agentProcess = $null
