@@ -11,7 +11,15 @@ PC Panel Hub is intentionally split into small local processes:
 2. `metrics_agent.py`
    - Serves `GET /snapshot` on the loopback endpoint configured by `metrics.listenHost`
      and `metrics.listenPort`; `metrics.url` must agree with that endpoint.
-   - Collects hardware, network, disk, weather, FPS, foreground app, and health data.
+   - Samples hardware, network, disk, weather, FPS, and foreground app in the
+     background. Each source has one worker and no pending sample queue. The
+     coordinator assembles a complete response once per second when sampling
+     advances, and HTTP readers take the latest encoded generation from memory.
+     The first response has the normal unavailable fields until a sample arrives.
+   - Failed reads or results older than three seconds fall back to the existing
+     unavailable fields for that source. Sources with their own freshness rules,
+     such as GPU, weather and TimeAudit, continue to apply those rules. A stall of
+     the whole sampler retains the last generation and marks it stale.
    - Reads throughput from the configured physical public-egress interface only.
      Tunnel and virtualization adapters are excluded instead of being added to the
      physical counters; a missing or ambiguous interface fails closed.
@@ -19,7 +27,8 @@ PC Panel Hub is intentionally split into small local processes:
      when available. If that counter is unavailable, it falls back to Win32
      `GetSystemTimes` busy time and then `psutil`.
    - Adds `trust` scoring to every snapshot.
-   - Writes data trust diagnostics to `out\data-trust.jsonl`.
+   - Publishes the live projection and writes data trust diagnostics to
+     `out\data-trust.jsonl` on a separate worker that picks up the latest generation.
 
 3. `top_processes_helper.py`
    - Samples process CPU/RAM independently every 3 seconds.
@@ -54,11 +63,18 @@ PC Panel Hub is intentionally split into small local processes:
    - Treats a real HTTP response as metrics health. A stale process-table entry
      cannot suppress replacement; startup waits for the configured metrics port to release.
 
+6. `StartSideScreenWatchdog.ps1`
+   - Checks collector progress independently of the renderer. The private
+     loopback `/health` reports the collector PID, snapshot sequence, and
+     monotonic age of the latest publication. The recovery worker verifies
+     process ownership and checks again before replacing a missing or stalled collector.
+     Read failures reported by the renderer are diagnostic only.
+
 ## Narrow telemetry interface
 
 The metrics service also serves `GET /public-telemetry` as
-`turzx.public-telemetry.v1`. It reuses the existing sampler rather than building
-another snapshot or collection loop. The response is limited to network probe
+`turzx.public-telemetry.v1`. Its narrow projection is published with the snapshot
+from the existing network probe and DPC samplers. The response is limited to network probe
 quality and Windows DPC time; it excludes probe targets, interface names,
 foreground applications, processes, accounts and raw errors. The existing
 `/snapshot` contract remains intact.

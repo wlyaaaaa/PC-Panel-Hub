@@ -7,6 +7,7 @@ from collections import deque
 import csv
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 import datetime as dt
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
@@ -32,6 +33,8 @@ from panel_live import publish_live
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18765
 SCHEMA_VERSION = 1
+SNAPSHOT_INTERVAL_SECONDS = 1.0
+SNAPSHOT_MAX_AGE_SECONDS = 3.0
 CPU_INITIAL_SAMPLE_WAIT_SECONDS = 0.05
 GPU_CACHE_TTL_SECONDS = 1.0
 GPU_FAILURE_CACHE_TTL_SECONDS = 3.0
@@ -66,6 +69,7 @@ FPS_SAMPLE_FRESH_SECONDS = 10.0
 TOP_PROCESSES_CACHE_TTL_SECONDS = 5.0
 TOP_PROCESSES_HELPER_MAX_AGE_SECONDS = 10.0
 DEFAULT_DISPLAY_TIMEZONE = "Asia/Shanghai"
+DEFAULT_DISPLAY_TZINFO = dt.timezone(dt.timedelta(hours=8), name="CST")
 DEFAULT_TIMEAUDIT_DB_HOST_PORT = 45432
 LEGACY_TIMEAUDIT_DB_HOST_PORT = 55432
 
@@ -187,8 +191,7 @@ _weather_cache_key: str | None = None
 _weather_cache_lock = threading.Lock()
 _weather_refreshing = False
 _weather_refresh_thread: threading.Thread | None = None
-_config_cache: dict[str, Any] | None = None
-_config_cache_mtime: float | None = None
+_config_cache: tuple[float, dict[str, Any]] | None = None
 _top_processes_cache_value: list[dict[str, Any]] | None = None
 _top_processes_cache_expires_at = 0.0
 _top_processes_cache_limit = 0
@@ -234,7 +237,7 @@ def display_tzinfo(timezone_name: str | None = None) -> dt.tzinfo:
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):
-        return dt.timezone(dt.timedelta(hours=8), name="CST")
+        return DEFAULT_DISPLAY_TZINFO
 
 
 def configured_timezone_name() -> str:
@@ -390,64 +393,75 @@ def empty_snapshot() -> dict[str, Any]:
 
 
 def build_snapshot(*, nonblocking_gpu: bool = False) -> dict[str, Any]:
-    # ThreadingHTTPServer may dispatch overlapping /snapshot requests. The
-    # collectors below share rate-sampler baselines and history buffers, so a
-    # second build must not advance or rewind that mutable state mid-sample.
+    # Synchronous callers share sampler baselines and history buffers.
     with _snapshot_build_lock:
         return _build_snapshot_unlocked(nonblocking_gpu=nonblocking_gpu)
 
 
+def _snapshot_collectors(nonblocking_gpu: bool) -> dict[str, Callable[[], Any]]:
+    return {
+        "weather": read_weather_snapshot,
+        "foreground_app": read_foreground_app,
+        "cpu": read_cpu_snapshot,
+        "gpu": read_gpu_snapshot_background if nonblocking_gpu else read_gpu_snapshot,
+        "fps": read_fps_snapshot,
+        "memory": read_memory_snapshot,
+        "disks": enumerate_disks,
+        "physical_disks": read_physical_disks,
+        "network": read_network_snapshot,
+        "top_processes": read_top_processes,
+    }
+
+
+def _read_display_settings() -> tuple[dt.tzinfo, float | None]:
+    return display_tzinfo(), _configured_refresh_interval_seconds()
+
+
 def _build_snapshot_unlocked(*, nonblocking_gpu: bool = False) -> dict[str, Any]:
-    snapshot = empty_snapshot()
-    now_dt = dt.datetime.now(dt.timezone.utc)
-    now = (
-        now_dt.replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
+    values = {}
+    errors: list[dict[str, str]] = []
+    for key, collector in _snapshot_collectors(nonblocking_gpu).items():
+        try:
+            values[key] = collector()
+        except Exception as exc:
+            errors.append({"component": key, "error": f"{type(exc).__name__}: {exc}"})
+    snapshot = _assemble_snapshot(
+        values, errors, read_lhm_sensor_snapshot(), _read_display_settings(), _DPC_TIME_SAMPLER.sample(),
     )
+    _publish_snapshot_files(snapshot)
+    return snapshot
+
+
+def _assemble_snapshot(
+    values: dict[str, Any],
+    errors: list[dict[str, str]],
+    lhm_sensors: dict[str, Any],
+    display_settings: tuple[dt.tzinfo, float | None],
+    dpc_percent: float | None,
+) -> dict[str, Any]:
+    snapshot = empty_snapshot()
+    # Sensor overlays update only the outer metric dictionaries, owned by this snapshot.
+    snapshot.update({key: dict(value) if isinstance(value, dict) else value for key, value in values.items()})
+    timezone, refresh_interval = display_settings
+    now_dt = dt.datetime.now(dt.timezone.utc)
     snapshot["timestamp_unix_ms"] = int(now_dt.timestamp() * 1000)
     snapshot["sequence"] = next_sequence()
-    snapshot["time"] = display_time_iso_from_utc(now_dt)
-    snapshot["health"]["generated_at"] = now
-
-    errors: list[dict[str, str]] = []
-    collectors: list[tuple[str, Callable[[], Any]]] = [
-        ("weather", read_weather_snapshot),
-        ("foreground_app", read_foreground_app),
-        ("cpu", read_cpu_snapshot),
-        ("gpu", read_gpu_snapshot_background if nonblocking_gpu else read_gpu_snapshot),
-        ("fps", read_fps_snapshot),
-        ("memory", read_memory_snapshot),
-        ("disks", enumerate_disks),
-        ("physical_disks", read_physical_disks),
-        ("network", read_network_snapshot),
-        ("top_processes", read_top_processes),
-    ]
-
-    for key, collector in collectors:
-        try:
-            snapshot[key] = collector()
-        except Exception as exc:  # Keep the HTTP schema stable even on partial failure.
-            errors.append(
-                {
-                    "component": key,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            )
-
+    snapshot["time"] = now_dt.astimezone(timezone).isoformat(timespec="seconds")
+    snapshot["health"]["generated_at"] = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
     _merge_gpu_vram_into_memory(snapshot)
-    _merge_lhm_sensors(snapshot)
-    snapshot["health"]["refresh_interval_seconds"] = _configured_refresh_interval_seconds()
-    snapshot["health"]["dpc_latency_us"] = None
+    _merge_lhm_sensors(snapshot, lhm_sensors)
+    snapshot["health"]["refresh_interval_seconds"] = refresh_interval
     network = snapshot.get("network")
-    dpc_percent = _DPC_TIME_SAMPLER.sample()
     if isinstance(network, dict) and dpc_percent is not None:
         network["dpc_percent"] = dpc_percent
         network["source"] = _append_source(network.get("source"), "pdh")
 
     fps = snapshot.get("fps")
     fps_status = fps.get("status") if isinstance(fps, dict) else None
-    if fps_status in {"stale", "error"}:
+    if "fps" not in values:
+        failure = next((error["error"] for error in errors if error["component"] == "fps"), None)
+        fps.update(status="error" if failure else "connecting", detail=failure)
+    elif fps_status in {"stale", "error"}:
         errors.append(
             {
                 "component": "fps",
@@ -470,9 +484,12 @@ def _build_snapshot_unlocked(*, nonblocking_gpu: bool = False) -> dict[str, Any]
     if stale_hardware and not errors:
         snapshot["alert"]["level"] = "warn"
         snapshot["alert"]["message"] = "/".join(stale_hardware) + "部分指标为上次数据"
+    return snapshot
+
+
+def _publish_snapshot_files(snapshot: dict[str, Any]) -> None:
     _maybe_write_data_trust_log(snapshot)
     publish_live(snapshot)
-    return snapshot
 
 
 def build_trust_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -1071,15 +1088,16 @@ def _fetch_json(url: str, timeout: float) -> dict[str, Any]:
 
 
 def _load_config() -> dict[str, Any]:
-    global _config_cache, _config_cache_mtime
+    global _config_cache
 
     try:
         mtime = os.path.getmtime(CONFIG_PATH)
     except OSError:
         return {}
 
-    if _config_cache is not None and _config_cache_mtime == mtime:
-        return _config_cache
+    cached = _config_cache
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
 
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
@@ -1087,9 +1105,9 @@ def _load_config() -> dict[str, Any]:
     except (OSError, json.JSONDecodeError):
         return {}
 
-    _config_cache = payload if isinstance(payload, dict) else {}
-    _config_cache_mtime = mtime
-    return _config_cache
+    config = payload if isinstance(payload, dict) else {}
+    _config_cache = (mtime, config)
+    return config
 
 
 def read_lhm_sensor_snapshot() -> dict[str, Any]:
@@ -1394,8 +1412,7 @@ def _flatten_lhm_payload(node: Any, path: str, out: dict[str, Any]) -> None:
         _flatten_lhm_payload(child, current, out)
 
 
-def _merge_lhm_sensors(snapshot: dict[str, Any]) -> None:
-    sensors = read_lhm_sensor_snapshot()
+def _merge_lhm_sensors(snapshot: dict[str, Any], sensors: dict[str, Any]) -> None:
     if not sensors or sensors.get("status") in {"connecting", "unavailable"}:
         return
     source_suffix = "lhm_stale" if sensors.get("status") == "stale" else "lhm"
@@ -2173,9 +2190,10 @@ def _parse_float(value: Any) -> float | None:
     if match:
         text = match.group(0).replace(",", ".")
     try:
-        return float(text)
+        number = float(text)
     except ValueError:
         return None
+    return number if math.isfinite(number) else None
 
 
 def _round_float_or_none(value: Any) -> float | None:
@@ -3618,7 +3636,7 @@ def read_public_telemetry() -> dict[str, Any]:
 def _local_addresses() -> list[str]:
     addresses: set[str] = {"127.0.0.1"}
 
-    # Avoid hostname/FQDN DNS lookups here; they can block the /snapshot endpoint
+    # Avoid hostname/FQDN DNS lookups here; they can block the network collector
     # for several seconds on some Windows networks.
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -3933,35 +3951,177 @@ def _bytes_to_gb(value: int) -> float:
     return round(value / (1024**3), 2)
 
 
-def make_handler(snapshot_provider: Callable[[], dict[str, Any]],
-                 public_provider: Callable[[], dict[str, Any]] | None = None) -> type[BaseHTTPRequestHandler]:
+def _snapshot_unavailable(error: Exception | None = None) -> dict[str, Any]:
+    snapshot = empty_snapshot()
+    snapshot["alert"].update(level="warn", message="数据暂不可用")
+    now = utc_now_iso()
+    snapshot["time"] = now
+    snapshot["health"].update(status="degraded", generated_at=now)
+    if error is not None:
+        snapshot["health"]["errors"] = [{"component": "snapshot", "error": f"{type(error).__name__}: {error}"}]
+    return snapshot
+
+
+def _json_body(payload: dict[str, Any], *, public: bool = False) -> bytes:
+    return json.dumps(payload, ensure_ascii=public, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
+_SampleResult = tuple[float, Any, str | None]
+
+
+class _MetricSource:
+    def __init__(self, name: str, read: Callable[[], Any], stop: threading.Event):
+        self.latest: _SampleResult | None = None
+        threading.Thread(target=self._run, args=(read, stop), name=f"turzx-source-{name}", daemon=True).start()
+
+    def _run(self, read: Callable[[], Any], stop: threading.Event) -> None:
+        while not stop.is_set():
+            started = time.monotonic()
+            try:
+                value, error = read(), None
+            except Exception as exc:
+                value, error = None, f"{type(exc).__name__}: {exc}"
+            self.latest = (time.monotonic(), value, error)
+            stop.wait(max(0.0, SNAPSHOT_INTERVAL_SECONDS - (time.monotonic() - started)))
+
+
+@dataclass(frozen=True)
+class _PublishedSnapshot:
+    payload: dict[str, Any]
+    body: bytes
+    stale_body: bytes
+    public_body: bytes
+    completed_at: float
+
+
+class SnapshotSampler:
+    """Publish one complete generation for readers, with no I/O on their path."""
+
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self._files_ready = threading.Event()
+        cold = _snapshot_unavailable()
+        cold_body = _json_body(cold)
+        self._public_unavailable = _json_body(public_telemetry_projection({}, {}), public=True)
+        self._latest = _PublishedSnapshot(
+            cold, cold_body, cold_body,
+            _json_body(public_telemetry_projection({"status": "connecting"}, {}), public=True),
+            time.monotonic(),
+        )
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, name="turzx-snapshot-sampler", daemon=True).start()
+        threading.Thread(target=self._publish_files, name="turzx-snapshot-files", daemon=True).start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._files_ready.set()
+
+    def read_snapshot(self) -> bytes:
+        latest = self._latest
+        if time.monotonic() - latest.completed_at > SNAPSHOT_MAX_AGE_SECONDS:
+            return latest.stale_body
+        return latest.body
+
+    def read_public(self) -> bytes:
+        latest = self._latest
+        if time.monotonic() - latest.completed_at > SNAPSHOT_MAX_AGE_SECONDS:
+            return self._public_unavailable
+        return latest.public_body
+
+    def read_health(self) -> dict[str, Any]:
+        latest = self._latest
+        return {
+            "status": "ok", "service": "turzx-metrics", "process_id": os.getpid(),
+            "sequence": latest.payload["sequence"],
+            "sample_age_seconds": round(time.monotonic() - latest.completed_at, 3),
+        }
+
+    def _run(self) -> None:
+        started = last_sample = time.monotonic()
+        collectors = _snapshot_collectors(nonblocking_gpu=True)
+        sources = {
+            key: _MetricSource(key, read, self._stop)
+            for key, read in {
+                **collectors, "lhm": read_lhm_sensor_snapshot, "settings": _read_display_settings,
+                "latency": _NETWORK_SAMPLER.sample_latency, "dpc": _DPC_TIME_SAMPLER.sample_observation,
+            }.items()
+        }
+        while not self._stop.is_set():
+            tick = time.monotonic()
+            samples = {key: source.latest for key, source in sources.items()}
+            newest = max((sample[0] for key, sample in samples.items() if key != "settings" and sample), default=started)
+            if newest > last_sample:
+                try:
+                    self._publish(collectors, samples, started)
+                    last_sample = newest
+                except Exception as exc:
+                    warnings.warn(f"Snapshot publication failed: {type(exc).__name__}: {exc}")
+            self._stop.wait(max(0.0, SNAPSHOT_INTERVAL_SECONDS - (time.monotonic() - tick)))
+
+    def _publish(
+        self, collectors: dict[str, Callable[[], Any]], samples: dict[str, _SampleResult | None], started: float,
+    ) -> None:
+        values, errors = {}, []
+        now = time.monotonic()
+        for key, sample in samples.items():
+            completed_at, value, error = sample if sample is not None else (started, None, None)
+            if now - completed_at > SNAPSHOT_MAX_AGE_SECONDS:
+                error = "采集超时"
+            if error:
+                errors.append({"component": key, "error": error})
+            elif sample is not None:
+                values[key] = value
+        dpc = values.get("dpc", {})
+        snapshot = _assemble_snapshot(
+            {key: values[key] for key in collectors if key in values}, errors, values.get("lhm", {}),
+            values.get("settings", (DEFAULT_DISPLAY_TZINFO, None)), dpc.get("dpc_usage_percent"),
+        )
+        warning = "采集已中断 · 显示上次数据"
+        stale = dict(
+            snapshot, alert={"level": "warn", "message": warning, "items": []},
+            health=dict(snapshot["health"], status="degraded", detail=warning),
+        )
+        self._latest = _PublishedSnapshot(
+            snapshot, _json_body(snapshot), _json_body(stale),
+            _json_body(public_telemetry_projection(values.get("latency", {}), dpc), public=True),
+            time.monotonic(),
+        )
+        self._files_ready.set()
+
+    def _publish_files(self) -> None:
+        previous = None
+        while not self._stop.is_set():
+            self._files_ready.wait()
+            self._files_ready.clear()
+            latest = self._latest
+            if not self._stop.is_set() and latest is not previous:
+                previous = latest
+                try:
+                    _publish_snapshot_files(latest.payload)
+                except Exception as exc:
+                    warnings.warn(f"Snapshot file publication failed: {type(exc).__name__}: {exc}")
+
+
+def make_handler(
+    snapshot_provider: Callable[[], dict[str, Any] | bytes],
+    public_provider: Callable[[], dict[str, Any] | bytes] | None = None,
+    health_provider: Callable[[], dict[str, Any]] | None = None,
+) -> type[BaseHTTPRequestHandler]:
     class SnapshotHandler(BaseHTTPRequestHandler):
         server_version = "TURZXMetricsAgent/1.0"
 
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
             if path == "/health":
-                # Liveness is independent of slow first hardware/database samples.
-                body = b'{"status":"ok","service":"turzx-metrics"}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(health_provider() if health_provider else {"status": "ok", "service": "turzx-metrics"})
                 return
             if path == "/public-telemetry":
                 try:
                     payload = (public_provider or read_public_telemetry)()
                 except Exception:
                     payload = public_telemetry_projection({}, {})
-                body = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(payload, public=True)
                 return
             if path != "/snapshot":
                 self.send_error(404, "Not Found")
@@ -3970,32 +4130,21 @@ def make_handler(snapshot_provider: Callable[[], dict[str, Any]],
             try:
                 payload = snapshot_provider()
             except Exception as exc:
-                payload = empty_snapshot()
-                payload["alert"].update(level="warn", message="数据暂不可用")
-                now = utc_now_iso()
-                payload["time"] = now
-                payload["health"] = {
-                    "status": "degraded",
-                    "generated_at": now,
-                    "errors": [
-                        {
-                            "component": "snapshot",
-                            "error": f"{type(exc).__name__}: {exc}",
-                        }
-                    ],
-                }
+                payload = _snapshot_unavailable(exc)
+            self._send_json(payload)
 
-            body = json.dumps(
-                payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        def _send_json(self, payload: dict[str, Any] | bytes, *, public: bool = False) -> None:
+            body = payload if isinstance(payload, bytes) else _json_body(payload, public=public)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (ConnectionError, TimeoutError):
+                # A cancelled reader has no effect on the already published snapshot.
+                pass
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -4015,7 +4164,12 @@ def create_server(
     if not listen_address.is_loopback:
         raise ValueError("Metrics listen host must be a loopback address")
 
-    provider = snapshot_provider or (lambda: build_snapshot(nonblocking_gpu=True))
+    sampler = SnapshotSampler() if snapshot_provider is None else None
+    handler = (
+        make_handler(snapshot_provider) if sampler is None
+        else make_handler(sampler.read_snapshot, sampler.read_public, sampler.read_health)
+    )
+
     class MetricsHTTPServer(ThreadingHTTPServer):
         # On Windows SO_REUSEADDR may route requests to a dying earlier server.
         # Never replace a listener implicitly. A configuration change is explicit.
@@ -4027,7 +4181,15 @@ def create_server(
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             super().server_bind()
 
-    return MetricsHTTPServer((host, port), make_handler(provider))
+        def server_close(self) -> None:
+            if sampler is not None:
+                sampler.close()
+            super().server_close()
+
+    server = MetricsHTTPServer((host, port), handler)
+    if sampler is not None:
+        sampler.start()
+    return server
 
 
 def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
