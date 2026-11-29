@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -14,9 +15,6 @@ namespace TURZX.SideScreen
     public static class SideScreenStreamApp
     {
         private const string DefaultMetricsUrl = "http://127.0.0.1:18765/snapshot";
-        // The metrics endpoint can take just over 600ms while TimeAudit is
-        // producing a fresh snapshot.  Keep enough headroom for that tail
-        // without allowing a fetch to consume the whole one-second frame.
         private const int DefaultHttpTimeoutMs = 750;
         private const int DefaultPreviewIntervalSeconds = 45;
         private const int DefaultSendTimeoutMilliseconds = 10000;
@@ -49,22 +47,29 @@ namespace TURZX.SideScreen
                 return 2;
             }
 
-            ApplyCriticalScheduling();
+            using (FrameOutput output = new FrameOutput())
+            using (SnapshotFeed snapshots = options.UseSample ? null : new SnapshotFeed(options))
+            {
+                return Run(options, output, snapshots);
+            }
+        }
 
+        private static int Run(StreamOptions options, FrameOutput output, SnapshotFeed snapshots)
+        {
+            ApplyCriticalScheduling(output);
             int frame = 0;
             int sent = 0;
             int failed = 0;
             Stopwatch total = Stopwatch.StartNew();
             TurzxHelperSender.DiffSession diffSession = null;
             byte[] previousFrameData = null;
-            Snapshot lastSnapshot = null;
             long diffSequence = 0;
             long previousFrameStartTicks = -1;
             int consecutiveSendFailures = 0;
             int lastFullFrame = 0;
             long lastPreviewTicks = -1;
 
-            Console.WriteLine("TURZX stream starting: frames=" + (options.FrameCount == 0 ? "infinite" : options.FrameCount.ToString()) +
+            output.Log("TURZX stream starting: frames=" + (options.FrameCount == 0 ? "infinite" : options.FrameCount.ToString()) +
                 ", intervalMs=" + options.IntervalMs +
                 ", previewIntervalSeconds=" + options.PreviewIntervalSeconds +
                 ", dryRun=" + options.DryRun +
@@ -78,7 +83,7 @@ namespace TURZX.SideScreen
             {
                 if (options.UseDiff && !options.DryRun)
                 {
-                    diffSession = new TurzxHelperSender.DiffSession(options.Root, options.Port, options.DevCode);
+                    diffSession = new TurzxHelperSender.DiffSession(options.Root, options.Port, options.DevCode, output.Log);
                 }
 
                 while (options.FrameCount == 0 || frame < options.FrameCount)
@@ -90,8 +95,9 @@ namespace TURZX.SideScreen
                         : TicksToMilliseconds(frameStartTicks - previousFrameStartTicks, Stopwatch.Frequency);
                     previousFrameStartTicks = frameStartTicks;
                     Stopwatch frameWatch = Stopwatch.StartNew();
-                    string snapshotStatus = "none";
-                    long fetchMs = 0;
+                    SnapshotReading reading = snapshots == null ? SampleReading(frame, options.IntervalMs) : snapshots.Current;
+                    string snapshotStatus = reading.Status;
+                    long fetchMs = reading.FetchMs;
                     long renderMs = 0;
                     long sendMs = 0;
                     bool sendAttempted = false;
@@ -99,155 +105,150 @@ namespace TURZX.SideScreen
                     string frameStatus = "ok";
                     string frameError = null;
                     string frameTransport = "none";
+                    Bitmap bitmap = null;
                     try
                     {
-                        Stopwatch fetchWatch = Stopwatch.StartNew();
-                        Snapshot snapshot = FetchFrameSnapshot(options, frame, ref lastSnapshot, out snapshotStatus);
-                        fetchWatch.Stop();
-                        fetchMs = fetchWatch.ElapsedMilliseconds;
-                        ApplyStreamInterval(snapshot, options.IntervalMs);
                         Stopwatch renderWatch = Stopwatch.StartNew();
-                        using (Bitmap bitmap = SideScreenRenderer.Render(snapshot, snapshotStatus))
+                        bitmap = SideScreenRenderer.Render(reading.Snapshot, snapshotStatus);
+                        renderWatch.Stop();
+                        renderMs = renderWatch.ElapsedMilliseconds;
+                        if (options.DryRun)
                         {
-                            renderWatch.Stop();
-                            renderMs = renderWatch.ElapsedMilliseconds;
-                            if (options.DryRun)
+                            sent++;
+                            consecutiveSendFailures = 0;
+                        }
+                        else if (options.UseDiff)
+                        {
+                            sendAttempted = true;
+                            sendWatch = Stopwatch.StartNew();
+                            DateTime sendStartedUtc = DateTime.UtcNow;
+                            Stopwatch convertWatch = Stopwatch.StartNew();
+                            byte[] currentFrameData = diffSession.Convert(bitmap);
+                            convertWatch.Stop();
+                            DateTime convertReturnedUtc = DateTime.UtcNow;
+                            bool hasPreviousFrame = previousFrameData != null;
+                            if (ShouldSendFullFrame(frame, hasPreviousFrame, options.FullResyncEveryFrames) ||
+                                ShouldSendHybridWarmupFullFrame(frame, options.HybridRefresh, hasPreviousFrame))
                             {
+                                frameTransport = "full_200";
+                                if (ShouldReopenDiffSessionBeforeFull(options.HybridRefresh, hasPreviousFrame))
+                                {
+                                    diffSession.Dispose();
+                                    diffSession = new TurzxHelperSender.DiffSession(options.Root, options.Port, options.DevCode, output.Log);
+                                }
+                                string fullMessage;
+                                int baselineRepeats = ResolveFullBaselineRepeatCount(options.HybridRefresh, hasPreviousFrame);
+                                bool primeBaseline = ShouldPrimeFullBaseline(options.HybridRefresh, hasPreviousFrame);
+                                bool fullOk = diffSession.SendFullWithTimeout(
+                                    currentFrameData,
+                                    options.SendTimeoutMs,
+                                    baselineRepeats,
+                                    primeBaseline ? 100 : 0,
+                                    primeBaseline,
+                                    options.BaselineBrightness,
+                                    out fullMessage);
+                                if (!fullOk)
+                                {
+                                    throw new InvalidOperationException(fullMessage);
+                                }
+                                sendWatch.Stop();
+                                sendMs = sendWatch.ElapsedMilliseconds;
                                 sent++;
                                 consecutiveSendFailures = 0;
-                                Console.WriteLine("frame " + frame + " rendered in " + frameWatch.ElapsedMilliseconds + "ms");
-                            }
-                            else if (options.UseDiff)
-                            {
-                                sendAttempted = true;
-                                sendWatch = Stopwatch.StartNew();
-                                DateTime sendStartedUtc = DateTime.UtcNow;
-                                Stopwatch convertWatch = Stopwatch.StartNew();
-                                byte[] currentFrameData = diffSession.Convert(bitmap);
-                                convertWatch.Stop();
-                                DateTime convertReturnedUtc = DateTime.UtcNow;
-                                bool hasPreviousFrame = previousFrameData != null;
-                                if (ShouldSendFullFrame(frame, hasPreviousFrame, options.FullResyncEveryFrames) ||
-                                    ShouldSendHybridWarmupFullFrame(frame, options.HybridRefresh, hasPreviousFrame))
+                                if (ShouldResetDiffSequenceAfterFull(options.HybridRefresh, hasPreviousFrame))
                                 {
-                                    frameTransport = "full_200";
-                                    if (ShouldReopenDiffSessionBeforeFull(options.HybridRefresh, hasPreviousFrame))
-                                    {
-                                        diffSession.Dispose();
-                                        diffSession = new TurzxHelperSender.DiffSession(options.Root, options.Port, options.DevCode);
-                                    }
-                                    string fullMessage;
-                                    int baselineRepeats = ResolveFullBaselineRepeatCount(options.HybridRefresh, hasPreviousFrame);
-                                    bool primeBaseline = ShouldPrimeFullBaseline(options.HybridRefresh, hasPreviousFrame);
-                                    bool fullOk = diffSession.SendFullWithTimeout(
-                                        currentFrameData,
-                                        options.SendTimeoutMs,
-                                        baselineRepeats,
-                                        primeBaseline ? 100 : 0,
-                                        primeBaseline,
-                                        options.BaselineBrightness,
-                                        out fullMessage);
-                                    if (!fullOk)
-                                    {
-                                        throw new InvalidOperationException(fullMessage);
-                                    }
-                                    sendWatch.Stop();
-                                    sendMs = sendWatch.ElapsedMilliseconds;
-                                    sent++;
-                                    consecutiveSendFailures = 0;
-                                    if (ShouldResetDiffSequenceAfterFull(options.HybridRefresh, hasPreviousFrame))
-                                    {
-                                        diffSequence = 0;
-                                    }
-                                    lastFullFrame = frame;
-                                    Console.WriteLine("frame " + frame + " FULL sent in " + sendWatch.ElapsedMilliseconds + "ms: frameBytes=" + currentFrameData.Length + ", repeats=" + baselineRepeats);
+                                    diffSequence = 0;
                                 }
-                                else
-                                {
-                                    frameTransport = "diff_204";
-                                    long sequence = diffSequence++;
-                                    int result;
-                                    string diffMessage;
-                                    DateTime boundedStartedUtc = DateTime.UtcNow;
-                                    Stopwatch boundedWatch = Stopwatch.StartNew();
-                                    bool diffOk = diffSession.SendDiffWithTimeout(
-                                        previousFrameData,
-                                        currentFrameData,
-                                        sequence,
-                                        false,
-                                        false,
-                                        options.DiffSendTimeoutMs,
-                                        out result,
-                                        out diffMessage);
-                                    boundedWatch.Stop();
-                                    DateTime boundedReturnedUtc = DateTime.UtcNow;
-                                    if (!diffOk)
-                                    {
-                                        throw new InvalidOperationException(diffMessage);
-                                    }
-                                    sendWatch.Stop();
-                                    sendMs = sendWatch.ElapsedMilliseconds;
-                                    sent++;
-                                    consecutiveSendFailures = 0;
-                                    string slowDetails = sendMs > options.DiffSendTimeoutMs
-                                        ? ", convertMs=" + convertWatch.ElapsedMilliseconds +
-                                            ", boundedCallMs=" + boundedWatch.ElapsedMilliseconds +
-                                            ", sendStartUtc=" + sendStartedUtc.ToString("o") +
-                                            ", convertReturnUtc=" + convertReturnedUtc.ToString("o") +
-                                            ", boundedCallStartUtc=" + boundedStartedUtc.ToString("o") +
-                                            ", boundedCallReturnUtc=" + boundedReturnedUtc.ToString("o") +
-                                            ", diagnostic={" + diffMessage + "}" +
-                                            ", conversionDiagnostic={" + diffSession.DescribeLastConversionProgress() + "}"
-                                        : "";
-                                    Console.WriteLine("frame " + frame + " DIFF sent in " + sendWatch.ElapsedMilliseconds + "ms: seq=" + sequence + ", result=" + result + slowDetails);
-                                }
-
-                                previousFrameData = currentFrameData;
+                                lastFullFrame = frame;
+                                output.Log("frame " + frame + " FULL sent in " + sendMs + "ms: frameBytes=" + currentFrameData.Length + ", repeats=" + baselineRepeats);
                             }
                             else
                             {
-                                frameTransport = "full_200";
-                                sendAttempted = true;
-                                string message;
-                                sendWatch = Stopwatch.StartNew();
-                                bool ok = TurzxHelperSender.SendBitmap(options.Root, options.Port, bitmap, options.DevCode, options.SendTimeoutMs, out message);
+                                frameTransport = "diff_204";
+                                long sequence = diffSequence++;
+                                int result;
+                                string diffMessage;
+                                DateTime boundedStartedUtc = DateTime.UtcNow;
+                                Stopwatch boundedWatch = Stopwatch.StartNew();
+                                bool diffOk = diffSession.SendDiffWithTimeout(
+                                    previousFrameData,
+                                    currentFrameData,
+                                    sequence,
+                                    false,
+                                    false,
+                                    options.DiffSendTimeoutMs,
+                                    out result,
+                                    out diffMessage);
+                                boundedWatch.Stop();
+                                DateTime boundedReturnedUtc = DateTime.UtcNow;
+                                if (!diffOk)
+                                {
+                                    throw new InvalidOperationException(diffMessage);
+                                }
                                 sendWatch.Stop();
                                 sendMs = sendWatch.ElapsedMilliseconds;
-                                if (!ok)
+                                sent++;
+                                consecutiveSendFailures = 0;
+                                if (sendMs > options.DiffSendTimeoutMs)
                                 {
-                                    failed++;
-                                    consecutiveSendFailures++;
-                                    frameStatus = "send_failed";
-                                    frameError = message;
-                                    Console.WriteLine("frame " + frame + " send failed after " + sendWatch.ElapsedMilliseconds + "ms: " + message);
-                                    if (ShouldAbortAfterConsecutiveSendFailures(consecutiveSendFailures, options.MaxConsecutiveSendFailures))
-                                    {
-                                        frameWatch.Stop();
-                                        WriteHeartbeat(options, frame, sent, failed, consecutiveSendFailures, lastFullFrame, periodMs, fetchMs, renderMs, sendAttempted, sendMs, frameWatch.ElapsedMilliseconds, 0, snapshotStatus, "fatal", message, frameTransport);
-                                        Console.Error.WriteLine("stream fatal: consecutive send failures reached " + consecutiveSendFailures + "; exiting so watchdog can reopen " + options.Port);
-                                        return 1;
-                                    }
-                                }
-                                else
-                                {
-                                    sent++;
-                                    consecutiveSendFailures = 0;
-                                    lastFullFrame = frame;
-                                    Console.WriteLine("frame " + frame + " sent in " + sendWatch.ElapsedMilliseconds + "ms: " + message);
+                                    output.Log("frame " + frame + " DIFF sent in " + sendMs + "ms: seq=" + sequence + ", result=" + result +
+                                        ", convertMs=" + convertWatch.ElapsedMilliseconds +
+                                        ", boundedCallMs=" + boundedWatch.ElapsedMilliseconds +
+                                        ", sendStartUtc=" + sendStartedUtc.ToString("o") +
+                                        ", convertReturnUtc=" + convertReturnedUtc.ToString("o") +
+                                        ", boundedCallStartUtc=" + boundedStartedUtc.ToString("o") +
+                                        ", boundedCallReturnUtc=" + boundedReturnedUtc.ToString("o") +
+                                        ", diagnostic={" + diffMessage + "}" +
+                                        ", conversionDiagnostic={" + diffSession.DescribeLastConversionProgress() + "}");
                                 }
                             }
 
-                            long previewTicks = Stopwatch.GetTimestamp();
-                            if (!string.IsNullOrWhiteSpace(options.PreviewDir) &&
-                                ShouldWritePreview(lastPreviewTicks, previewTicks, Stopwatch.Frequency, options.PreviewIntervalSeconds))
+                            previousFrameData = currentFrameData;
+                        }
+                        else
+                        {
+                            frameTransport = "full_200";
+                            sendAttempted = true;
+                            string message;
+                            sendWatch = Stopwatch.StartNew();
+                            bool ok = TurzxHelperSender.SendBitmap(options.Root, options.Port, bitmap, options.DevCode, options.SendTimeoutMs, out message);
+                            sendWatch.Stop();
+                            sendMs = sendWatch.ElapsedMilliseconds;
+                            if (!ok)
                             {
-                                // Diagnostic PNG encoding and disk I/O are never allowed on the
-                                // primary COM send path. Overlapping previews are deliberately dropped.
-                                string preview = Path.Combine(options.PreviewDir, "stream-last.png");
-                                if (TryQueuePreview(bitmap, preview))
+                                failed++;
+                                consecutiveSendFailures++;
+                                frameStatus = "send_failed";
+                                frameError = message;
+                                output.Log("frame " + frame + " send failed after " + sendMs + "ms: " + message);
+                                if (ShouldAbortAfterConsecutiveSendFailures(consecutiveSendFailures, options.MaxConsecutiveSendFailures))
                                 {
-                                    lastPreviewTicks = previewTicks;
+                                    frameWatch.Stop();
+                                    QueueHeartbeat(output, options, frame, sent, failed, consecutiveSendFailures, lastFullFrame, periodMs, fetchMs, renderMs, sendAttempted, sendMs, frameWatch.ElapsedMilliseconds, 0, snapshotStatus, "fatal", message, frameTransport);
+                                    output.Error("stream fatal: consecutive send failures reached " + consecutiveSendFailures + "; exiting so watchdog can reopen " + options.Port);
+                                    return 1;
                                 }
+                            }
+                            else
+                            {
+                                sent++;
+                                consecutiveSendFailures = 0;
+                                lastFullFrame = frame;
+                                output.Log("frame " + frame + " sent in " + sendMs + "ms: " + message);
+                            }
+                        }
+
+                        long previewTicks = Stopwatch.GetTimestamp();
+                        if (!string.IsNullOrWhiteSpace(options.PreviewDir) &&
+                            ShouldWritePreview(lastPreviewTicks, previewTicks, Stopwatch.Frequency, options.PreviewIntervalSeconds))
+                        {
+                            // Diagnostic PNG encoding and disk I/O are never allowed on the
+                            // primary COM send path. Overlapping previews are deliberately dropped.
+                            string preview = Path.Combine(options.PreviewDir, "stream-last.png");
+                            if (TryQueuePreview(bitmap, preview, output.Log))
+                            {
+                                bitmap = null; // The preview worker owns it now.
+                                lastPreviewTicks = previewTicks;
                             }
                         }
                     }
@@ -261,22 +262,22 @@ namespace TURZX.SideScreen
                         failed++;
                         frameStatus = "exception";
                         frameError = DescribeException(ex);
-                        Console.WriteLine("frame " + frame + " exception: " + frameError);
+                        output.Log("frame " + frame + " exception: " + frameError);
                         if (sendAttempted || IsLikelyDeviceSendFailure(ex))
                         {
                             consecutiveSendFailures++;
-                            Console.WriteLine("frame " + frame + " consecutiveSendFailures=" + consecutiveSendFailures);
+                            output.Log("frame " + frame + " consecutiveSendFailures=" + consecutiveSendFailures);
                             bool terminalSerialFault = options.HybridRefresh && sendAttempted &&
                                 diffSession != null && diffSession.EndpointUnresponsive;
                             if (!terminalSerialFault && options.HybridRefresh && diffSession != null &&
                                 diffSession.CanReopenAfterFailure && consecutiveSendFailures == 1)
                             {
-                                WriteSerialFailureEvidence(options, diffSession, frameError);
+                                QueueSerialFailureEvidence(output, options, diffSession, frameError);
                                 diffSession.Dispose();
-                                diffSession = new TurzxHelperSender.DiffSession(options.Root, options.Port, options.DevCode);
+                                diffSession = new TurzxHelperSender.DiffSession(options.Root, options.Port, options.DevCode, output.Log);
                                 previousFrameData = null;
                                 diffSequence = 0;
-                                Console.WriteLine("serial recovery: reopened " + options.Port + "; next frame restores full baseline");
+                                output.Log("serial recovery: reopened " + options.Port + "; next frame restores full baseline");
                                 continue;
                             }
                             if (terminalSerialFault || ShouldAbortAfterSendFailure(
@@ -286,18 +287,22 @@ namespace TURZX.SideScreen
                                 options.MaxConsecutiveSendFailures))
                             {
                                 frameWatch.Stop();
-                                WriteHeartbeat(options, frame, sent, failed, consecutiveSendFailures, lastFullFrame, periodMs, fetchMs, renderMs, sendAttempted, sendMs, frameWatch.ElapsedMilliseconds, 0, snapshotStatus, "fatal", frameError, frameTransport, terminalSerialFault);
-                                WriteSerialFailureEvidence(options, diffSession, frameError);
-                                Console.Error.WriteLine("stream fatal: consecutive send failures reached " + consecutiveSendFailures + "; exiting so watchdog can reopen " + options.Port);
+                                QueueHeartbeat(output, options, frame, sent, failed, consecutiveSendFailures, lastFullFrame, periodMs, fetchMs, renderMs, sendAttempted, sendMs, frameWatch.ElapsedMilliseconds, 0, snapshotStatus, "fatal", frameError, frameTransport, terminalSerialFault);
+                                QueueSerialFailureEvidence(output, options, diffSession, frameError);
+                                output.Error("stream fatal: consecutive send failures reached " + consecutiveSendFailures + "; exiting so watchdog can reopen " + options.Port);
                                 return 1;
                             }
                         }
                     }
+                    finally
+                    {
+                        if (bitmap != null) bitmap.Dispose();
+                    }
 
                     frameWatch.Stop();
                     int sleepMs = ComputeSleepMilliseconds(frameStartTicks, options.IntervalMs, Stopwatch.GetTimestamp(), Stopwatch.Frequency);
-                    WriteHeartbeat(options, frame, sent, failed, consecutiveSendFailures, lastFullFrame, periodMs, fetchMs, renderMs, sendAttempted, sendMs, frameWatch.ElapsedMilliseconds, sleepMs, snapshotStatus, frameStatus, frameError, frameTransport);
-                    Console.WriteLine("frame " + frame + " timing: periodMs=" + periodMs + ", fetchMs=" + fetchMs + ", renderMs=" + renderMs + ", sendMs=" + sendMs + ", elapsedMs=" + frameWatch.ElapsedMilliseconds + ", sleepMs=" + sleepMs + ", data=" + snapshotStatus);
+                    QueueHeartbeat(output, options, frame, sent, failed, consecutiveSendFailures, lastFullFrame, periodMs, fetchMs, renderMs, sendAttempted, sendMs, frameWatch.ElapsedMilliseconds, sleepMs, snapshotStatus, frameStatus, frameError, frameTransport);
+                    output.Log("frame " + frame + " timing: periodMs=" + periodMs + ", fetchMs=" + fetchMs + ", renderMs=" + renderMs + ", sendMs=" + sendMs + ", elapsedMs=" + frameWatch.ElapsedMilliseconds + ", sleepMs=" + sleepMs + ", data=" + snapshotStatus + ", transport=" + frameTransport + ", utc=" + DateTime.UtcNow.ToString("o"));
                     if (sleepMs > 0 && (options.FrameCount == 0 || frame < options.FrameCount))
                     {
                         SleepUntil(frameStartTicks + MillisecondsToStopwatchTicks(options.IntervalMs, Stopwatch.Frequency));
@@ -306,7 +311,7 @@ namespace TURZX.SideScreen
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine("stream fatal: " + DescribeException(ex));
+                output.Error("stream fatal: " + DescribeException(ex));
                 return 1;
             }
             finally
@@ -317,15 +322,22 @@ namespace TURZX.SideScreen
                 }
             }
 
-            Console.WriteLine("TURZX stream stopped: renderedOrSent=" + sent + ", failed=" + failed + ", elapsedMs=" + total.ElapsedMilliseconds);
+            if (options.FrameCount > 0)
+            {
+                SpinWait.SpinUntil(delegate { return Volatile.Read(ref previewWorkerActive) == 0; }, 750);
+            }
+            output.Log("TURZX stream stopped: renderedOrSent=" + sent + ", failed=" + failed + ", elapsedMs=" + total.ElapsedMilliseconds);
             return failed == 0 ? 0 : 1;
         }
 
-        private static void WriteSerialFailureEvidence(StreamOptions options, TurzxHelperSender.DiffSession session, string failure)
+        private static void QueueSerialFailureEvidence(FrameOutput output, StreamOptions options, TurzxHelperSender.DiffSession session, string failure)
         {
             if (session == null || string.IsNullOrWhiteSpace(options.PreviewDir)) return;
-            try { session.WriteSerialFailureEvidence(Path.Combine(options.PreviewDir, "serial-native-failure.json"), failure); }
-            catch (Exception error) { Console.Error.WriteLine("serial evidence write failed: " + error.Message); }
+            output.Evidence(delegate
+            {
+                try { session.WriteSerialFailureEvidence(Path.Combine(options.PreviewDir, "serial-native-failure.json"), failure); }
+                catch (Exception error) { output.Error("serial evidence write failed: " + error.Message); }
+            });
         }
 
         internal static Snapshot SelectSnapshotAfterFetchFailureForTest(Snapshot lastSnapshot, Exception error, out string status)
@@ -434,7 +446,7 @@ namespace TURZX.SideScreen
 
         internal static bool TryQueuePreviewForTest(Bitmap bitmap, string path)
         {
-            return TryQueuePreview(bitmap, path);
+            return TryQueuePreview(bitmap, path, Console.WriteLine);
         }
 
         internal static void WriteUtf8TextAtomicallyForTest(string path, string content)
@@ -569,7 +581,7 @@ namespace TURZX.SideScreen
             return nowTicks - lastPreviewTicks >= intervalTicks;
         }
 
-        private static void ApplyCriticalScheduling()
+        private static void ApplyCriticalScheduling(FrameOutput output)
         {
             try
             {
@@ -585,7 +597,7 @@ namespace TURZX.SideScreen
             }
             catch (Exception priorityError)
             {
-                Console.Error.WriteLine("stream priority warning: " + DescribeException(priorityError));
+                output.Error("stream priority warning: " + DescribeException(priorityError));
             }
 
             try
@@ -597,7 +609,7 @@ namespace TURZX.SideScreen
             }
             catch (Exception priorityError)
             {
-                Console.Error.WriteLine("stream thread priority warning: " + DescribeException(priorityError));
+                output.Error("stream thread priority warning: " + DescribeException(priorityError));
             }
         }
 
@@ -611,17 +623,15 @@ namespace TURZX.SideScreen
             Volatile.Write(ref previewWorkerActive, 0);
         }
 
-        private static bool TryQueuePreview(Bitmap bitmap, string path)
+        private static bool TryQueuePreview(Bitmap bitmap, string path, Action<string> log)
         {
-            if (!TryReservePreviewWorker())
+            if (bitmap == null || !TryReservePreviewWorker())
             {
                 return false;
             }
 
-            Bitmap previewBitmap = null;
             try
             {
-                previewBitmap = (Bitmap)bitmap.Clone();
                 Thread previewThread = new Thread(delegate()
                 {
                     try
@@ -631,15 +641,15 @@ namespace TURZX.SideScreen
                         {
                             Directory.CreateDirectory(directory);
                         }
-                        SavePreviewAtomically(previewBitmap, path);
+                        SavePreviewAtomically(bitmap, path);
                     }
                     catch (Exception previewError)
                     {
-                        Console.WriteLine("preview warning: " + DescribeException(previewError));
+                        log("preview warning: " + DescribeException(previewError));
                     }
                     finally
                     {
-                        previewBitmap.Dispose();
+                        bitmap.Dispose();
                         ReleasePreviewWorker();
                     }
                 });
@@ -648,14 +658,10 @@ namespace TURZX.SideScreen
                 previewThread.Start();
                 return true;
             }
-            catch (Exception previewSetupError)
+            catch (Exception error)
             {
-                if (previewBitmap != null)
-                {
-                    previewBitmap.Dispose();
-                }
                 ReleasePreviewWorker();
-                Console.WriteLine("preview setup warning: " + DescribeException(previewSetupError));
+                log("preview setup warning: " + DescribeException(error));
                 return false;
             }
         }
@@ -832,7 +838,8 @@ namespace TURZX.SideScreen
             return result;
         }
 
-        private static void WriteHeartbeat(
+        private static void QueueHeartbeat(
+            FrameOutput output,
             StreamOptions options,
             int frame,
             int sent,
@@ -857,31 +864,35 @@ namespace TURZX.SideScreen
                 return;
             }
 
-            StringBuilder json = new StringBuilder();
-            json.AppendLine("{");
-            AppendJsonProperty(json, "utc", DateTime.UtcNow.ToString("o"), true);
-            AppendJsonProperty(json, "port", options.Port, true);
-            AppendJsonProperty(json, "status", frameStatus, true);
-            AppendJsonProperty(json, "snapshot_status", snapshotStatus, true);
-            AppendJsonProperty(json, "error", frameError, true);
-            if (terminalSerialFault) AppendJsonProperty(json, "serial_fault", "endpoint-unresponsive", true);
-            AppendJsonProperty(json, "transport_mode", ResolveTransportMode(options.HybridRefresh, options.UseDiff), true);
-            AppendJsonProperty(json, "frame_transport", frameTransport, true);
-            AppendJsonProperty(json, "frame", frame, true);
-            AppendJsonProperty(json, "sent", sent, true);
-            AppendJsonProperty(json, "failed", failed, true);
-            AppendJsonProperty(json, "consecutive_send_failures", consecutiveSendFailures, true);
-            AppendJsonProperty(json, "last_full_frame", lastFullFrame, true);
-            AppendJsonProperty(json, "full_resync_every_frames", options.FullResyncEveryFrames, true);
-            AppendJsonProperty(json, "period_ms", periodMs, true);
-            AppendJsonProperty(json, "fetch_ms", fetchMs, true);
-            AppendJsonProperty(json, "render_ms", renderMs, true);
-            AppendJsonProperty(json, "send_attempted", sendAttempted, true);
-            AppendJsonProperty(json, "send_ms", sendMs, true);
-            AppendJsonProperty(json, "elapsed_ms", elapsedMs, true);
-            AppendJsonProperty(json, "sleep_ms", sleepMs, false);
-            json.AppendLine("}");
-            WriteHeartbeatCopies(options.PreviewDir, frame, json.ToString());
+            DateTime utc = DateTime.UtcNow;
+            output.Heartbeat(delegate
+            {
+                StringBuilder json = new StringBuilder();
+                json.AppendLine("{");
+                AppendJsonProperty(json, "utc", utc.ToString("o"), true);
+                AppendJsonProperty(json, "port", options.Port, true);
+                AppendJsonProperty(json, "status", frameStatus, true);
+                AppendJsonProperty(json, "snapshot_status", snapshotStatus, true);
+                AppendJsonProperty(json, "error", frameError, true);
+                if (terminalSerialFault) AppendJsonProperty(json, "serial_fault", "endpoint-unresponsive", true);
+                AppendJsonProperty(json, "transport_mode", ResolveTransportMode(options.HybridRefresh, options.UseDiff), true);
+                AppendJsonProperty(json, "frame_transport", frameTransport, true);
+                AppendJsonProperty(json, "frame", frame, true);
+                AppendJsonProperty(json, "sent", sent, true);
+                AppendJsonProperty(json, "failed", failed, true);
+                AppendJsonProperty(json, "consecutive_send_failures", consecutiveSendFailures, true);
+                AppendJsonProperty(json, "last_full_frame", lastFullFrame, true);
+                AppendJsonProperty(json, "full_resync_every_frames", options.FullResyncEveryFrames, true);
+                AppendJsonProperty(json, "period_ms", periodMs, true);
+                AppendJsonProperty(json, "fetch_ms", fetchMs, true);
+                AppendJsonProperty(json, "render_ms", renderMs, true);
+                AppendJsonProperty(json, "send_attempted", sendAttempted, true);
+                AppendJsonProperty(json, "send_ms", sendMs, true);
+                AppendJsonProperty(json, "elapsed_ms", elapsedMs, true);
+                AppendJsonProperty(json, "sleep_ms", sleepMs, false);
+                json.AppendLine("}");
+                WriteHeartbeatCopies(options.PreviewDir, frame, json.ToString());
+            });
         }
 
         private static bool WriteHeartbeatCopies(string previewDir, int frame, string content)
@@ -1059,27 +1070,149 @@ namespace TURZX.SideScreen
             return escaped.ToString();
         }
 
-        private static Snapshot FetchFrameSnapshot(StreamOptions options, int frame, ref Snapshot lastSnapshot, out string status)
+        private sealed class FrameOutput : IDisposable
         {
-            if (options.UseSample)
+            private readonly BlockingCollection<Action> logs = new BlockingCollection<Action>(128);
+            private readonly TextWriter stdout = Console.Out;
+            private readonly TextWriter stderr = Console.Error;
+            private readonly AutoResetEvent wake = new AutoResetEvent(false);
+            private readonly Thread statusThread;
+            private readonly Thread logThread;
+            private Action pendingHeartbeat;
+            private Action pendingEvidence;
+            private volatile bool finishing;
+
+            internal FrameOutput()
             {
-                Snapshot sample = SampleSnapshot(frame);
-                lastSnapshot = sample;
-                status = "sample";
-                return sample;
+                statusThread = new Thread(PublishStatus) { IsBackground = true, Name = "TURZX status" };
+                logThread = new Thread(PublishLogs) { IsBackground = true, Name = "TURZX logs" };
+                statusThread.Start();
+                logThread.Start();
             }
 
-            try
+            internal void Heartbeat(Action write)
             {
-                Snapshot snapshot = FetchSnapshot(options);
-                lastSnapshot = snapshot;
-                status = "fresh";
-                return snapshot;
+                Interlocked.Exchange(ref pendingHeartbeat, write);
+                wake.Set();
             }
-            catch (Exception ex)
+
+            internal void Evidence(Action write)
             {
-                return SelectSnapshotAfterFetchFailure(lastSnapshot, ex, out status);
+                Interlocked.Exchange(ref pendingEvidence, write);
+                wake.Set();
             }
+
+            internal void Log(string line) { TryLog(delegate { stdout.WriteLine(line); }); }
+            internal void Error(string line) { TryLog(delegate { stderr.WriteLine(line); }); }
+
+            private void TryLog(Action write)
+            {
+                try { logs.TryAdd(write); }
+                catch (InvalidOperationException) { } // A late diagnostic can race shutdown.
+            }
+
+            private void PublishStatus()
+            {
+                // A blocked console pipe must never delay the watchdog's heartbeat.
+                bool last;
+                do
+                {
+                    wake.WaitOne();
+                    last = finishing;
+                    Action heartbeat = Interlocked.Exchange(ref pendingHeartbeat, null);
+                    if (heartbeat != null) heartbeat();
+                    Action evidence = Interlocked.Exchange(ref pendingEvidence, null);
+                    if (evidence != null) evidence();
+                } while (!last);
+            }
+
+            private void PublishLogs()
+            {
+                try { foreach (Action write in logs.GetConsumingEnumerable()) write(); }
+                catch (IOException) { } // The launcher may have closed its output pipe.
+            }
+
+            public void Dispose()
+            {
+                finishing = true;
+                wake.Set();
+                // Finite runs and faults get a final publication attempt. Only exit can wait.
+                if (statusThread.Join(1500)) wake.Dispose();
+                logs.CompleteAdding();
+                if (logThread.Join(500) && !statusThread.IsAlive) logs.Dispose();
+            }
+        }
+
+        private sealed class SnapshotReading
+        {
+            internal readonly Snapshot Snapshot;
+            internal readonly string Status;
+            internal readonly long FetchMs;
+
+            internal SnapshotReading(Snapshot snapshot, string status, long fetchMs)
+            {
+                Snapshot = snapshot;
+                Status = status;
+                FetchMs = fetchMs;
+            }
+        }
+
+        private sealed class SnapshotFeed : IDisposable
+        {
+            private readonly ManualResetEvent stop = new ManualResetEvent(false);
+            private readonly Thread worker;
+            private SnapshotReading current;
+
+            internal SnapshotFeed(StreamOptions options)
+            {
+                string unusedStatus;
+                Snapshot empty = SelectSnapshotAfterFetchFailure(null, null, out unusedStatus);
+                ApplyStreamInterval(empty, options.IntervalMs);
+                current = new SnapshotReading(empty, "empty:Pending", 0);
+                worker = new Thread(delegate() { Poll(options); }) { IsBackground = true, Name = "TURZX metrics" };
+                worker.Start();
+            }
+
+            internal SnapshotReading Current { get { return Volatile.Read(ref current); } }
+
+            private void Poll(StreamOptions options)
+            {
+                int pollIntervalMs = Math.Max(1000, options.IntervalMs);
+                Snapshot lastSnapshot = null;
+                do
+                {
+                    long started = Stopwatch.GetTimestamp();
+                    string status = "fresh";
+                    Snapshot snapshot;
+                    try
+                    {
+                        snapshot = FetchSnapshotWithTotalDeadline(options.MetricsUrl, options.HttpTimeoutMs);
+                        ApplyStreamInterval(snapshot, options.IntervalMs);
+                        lastSnapshot = snapshot;
+                    }
+                    catch (Exception error)
+                    {
+                        snapshot = SelectSnapshotAfterFetchFailure(lastSnapshot, error, out status);
+                        if (lastSnapshot == null) ApplyStreamInterval(snapshot, options.IntervalMs);
+                    }
+                    long now = Stopwatch.GetTimestamp();
+                    Volatile.Write(ref current, new SnapshotReading(snapshot, status, TicksToMilliseconds(now - started, Stopwatch.Frequency)));
+                    if (stop.WaitOne(ComputeSleepMilliseconds(started, pollIntervalMs, now, Stopwatch.Frequency))) return;
+                } while (true);
+            }
+
+            public void Dispose()
+            {
+                stop.Set();
+                if (worker.Join(100)) stop.Dispose();
+            }
+        }
+
+        private static SnapshotReading SampleReading(int frame, int intervalMs)
+        {
+            Snapshot snapshot = SampleSnapshot(frame);
+            ApplyStreamInterval(snapshot, intervalMs);
+            return new SnapshotReading(snapshot, "sample", 0);
         }
 
         private static Snapshot SelectSnapshotAfterFetchFailure(Snapshot lastSnapshot, Exception error, out string status)
@@ -1103,11 +1236,6 @@ namespace TURZX.SideScreen
                     Detail = "采集超时，等待下一次数据"
                 }
             };
-        }
-
-        private static Snapshot FetchSnapshot(StreamOptions options)
-        {
-            return FetchSnapshotWithTotalDeadline(options.MetricsUrl, options.HttpTimeoutMs);
         }
 
         internal static Snapshot FetchSnapshotForTest(string metricsUrl, int timeoutMs)
@@ -1212,8 +1340,8 @@ namespace TURZX.SideScreen
             if (!work.Completed.Wait(timeoutMs))
             {
                 // CancellationTokenSource.Cancel can execute transport callbacks inline. Run it
-                // on a separate background thread so a starved or wedged HTTP stack cannot make
-                // the render loop exceed the caller-owned wall-clock deadline.
+                // on a separate background thread so a wedged transport callback cannot
+                // hold the poller past its wall-clock deadline.
                 Thread cancellationWorker = new Thread(delegate()
                 {
                     try
@@ -1222,7 +1350,7 @@ namespace TURZX.SideScreen
                     }
                     catch
                     {
-                        // The render loop has already failed closed to its cached snapshot.
+                        // The poller has already fallen back to its cached snapshot.
                     }
                 });
                 cancellationWorker.IsBackground = true;

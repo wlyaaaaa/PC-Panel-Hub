@@ -209,17 +209,16 @@ namespace TURZX.SideScreen
 
         public static byte[] ConvertBitmapToFrameData(string root, Bitmap bitmap)
         {
-            return ConvertBitmapToFrameData(root, bitmap, null);
-        }
-
-        private static byte[] ConvertBitmapToFrameData(string root, Bitmap bitmap, Action<string> stage)
-        {
-            if (stage != null) stage("validation");
             if (string.IsNullOrWhiteSpace(root))
             {
                 throw new ArgumentException("Root is required.", "root");
             }
+            ValidateBitmap(bitmap);
+            return ConvertBitmap(bitmap, ResolveBitmapConverter(LoadTurzxAssembly(root)), null);
+        }
 
+        private static void ValidateBitmap(Bitmap bitmap)
+        {
             if (bitmap == null)
             {
                 throw new ArgumentNullException("bitmap");
@@ -229,12 +228,11 @@ namespace TURZX.SideScreen
             {
                 throw new InvalidOperationException("Bitmap must be 480x1920; got " + bitmap.Width + "x" + bitmap.Height);
             }
+        }
 
-            Assembly asm = LoadTurzxAssembly(root, stage);
-            if (stage != null) stage("type-resolve");
-            Type frameType = asm.GetType("\u8DB5", true);
-            if (stage != null) stage("method-resolve");
-            MethodInfo convert = frameType.GetMethods(BindingFlags.Public | BindingFlags.Static)
+        private static MethodInfo ResolveBitmapConverter(Assembly assembly)
+        {
+            return assembly.GetType("\u8DB5", true).GetMethods(BindingFlags.Public | BindingFlags.Static)
                 .First(m =>
                 {
                     ParameterInfo[] p = m.GetParameters();
@@ -244,7 +242,10 @@ namespace TURZX.SideScreen
                         p[1].ParameterType == typeof(int) &&
                         p[2].ParameterType == typeof(int);
                 });
+        }
 
+        private static byte[] ConvertBitmap(Bitmap bitmap, MethodInfo convert, Action<string> stage)
+        {
             if (stage != null) stage("vendor-convert");
             byte[] frameData = (byte[])convert.Invoke(null, new object[] { bitmap, 4, Width });
             if (stage != null) stage("complete");
@@ -398,7 +399,7 @@ namespace TURZX.SideScreen
         {
             private const int NativeWriteTimeoutMs = 2000;
             private const int NativeWriteCompletionMs = NativeWriteTimeoutMs + 250;
-            private readonly string _root;
+            private readonly MethodInfo _convert;
             private readonly object _driver;
             private readonly object _serial;
             private readonly MethodInfo _sendFull;
@@ -597,8 +598,8 @@ namespace TURZX.SideScreen
                     devCode = DefaultDevCode;
                 }
 
-                _root = root;
                 Assembly asm = LoadTurzxAssembly(root);
+                _convert = ResolveBitmapConverter(asm);
                 Type driverType = asm.GetType("\u99DF", true);
                 _driver = Activator.CreateInstance(driverType, new object[] { devCode });
 
@@ -673,7 +674,9 @@ namespace TURZX.SideScreen
             {
                 ThrowIfDisposed();
                 _conversionProgress = null;
-                return ConvertBitmapToFrameData(_root, bitmap, SetConversionPhase);
+                SetConversionPhase("validation");
+                ValidateBitmap(bitmap);
+                return ConvertBitmap(bitmap, _convert, SetConversionPhase);
             }
 
             public void SendFull(byte[] frameData)
@@ -1072,15 +1075,12 @@ namespace TURZX.SideScreen
             }
         }
 
-        private static Assembly LoadTurzxAssembly(string root, Action<string> stage = null)
+        private static Assembly LoadTurzxAssembly(string root)
         {
-            if (stage != null) stage("assembly-resolve-setup");
             EnsureAssemblyResolve(root);
-            if (stage != null) stage("assembly-locate");
             string patched = System.IO.Path.Combine(root, "TURZX.weatherfix.metrics.exe");
             string original = System.IO.Path.Combine(root, "TURZX.exe");
             string assemblyPath = System.IO.File.Exists(patched) ? patched : original;
-            if (stage != null) stage("assembly-load");
             return Assembly.LoadFrom(assemblyPath);
         }
 

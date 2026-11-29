@@ -15,6 +15,7 @@ $program = @'
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -28,6 +29,7 @@ public static class TestStreamCadenceProgram
         try
         {
             Run();
+            VerifyHeartbeatsWithBlockedConsole();
             Console.WriteLine("OK stream cadence policy");
             return 0;
         }
@@ -253,10 +255,11 @@ public static class TestStreamCadenceProgram
             string slotBPath = System.IO.Path.Combine(atomicDir, "stream-heartbeat-b.json");
             Equal("odd frames use heartbeat slot B", "{\"frame\":3,\"status\":\"ok\"}", System.IO.File.ReadAllText(slotBPath));
 
-            var heartbeat = typeof(SideScreenStreamApp).GetMethod("WriteHeartbeat", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
-            Type optionsType = heartbeat.GetParameters()[0].ParameterType;
+            var heartbeat = typeof(SideScreenStreamApp).GetMethod("QueueHeartbeat", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            Type optionsType = heartbeat.GetParameters()[1].ParameterType;
             object streamOptions = optionsType.GetMethod("Parse").Invoke(null, new object[] { new[] { "--hybrid-refresh", "--preview-dir", atomicDir } });
-            heartbeat.Invoke(null, new object[] { streamOptions, 4, 1, 1, 1, 1, 1000L, 0L, 0L, true, 900L, 900L, 0, "ok", "fatal", "timeout", "diff_204", true });
+            using (IDisposable output = (IDisposable)Activator.CreateInstance(heartbeat.GetParameters()[0].ParameterType, true))
+                heartbeat.Invoke(null, new object[] { output, streamOptions, 4, 1, 1, 1, 1, 1000L, 0L, 0L, true, 900L, 900L, 0, "ok", "fatal", "timeout", "diff_204", true });
             Contains("terminal heartbeat carries the serial fault", "\"serial_fault\": \"endpoint-unresponsive\"", System.IO.File.ReadAllText(slotAPath));
         }
         finally
@@ -552,6 +555,42 @@ public static class TestStreamCadenceProgram
             Equal("exception context stays within its total limit", true, end > 0 && end <= "DIFF EXCEPTION - ".Length + 4096);
             Equal("exception output never adds a stack trace", false, message.Contains(" at TestStreamCadenceProgram"));
         }
+    }
+
+    private sealed class BlockedConsole : StringWriter
+    {
+        internal readonly ManualResetEventSlim Entered = new ManualResetEventSlim();
+        internal readonly ManualResetEventSlim Release = new ManualResetEventSlim();
+        public override void WriteLine(string line)
+        {
+            Entered.Set();
+            Release.Wait(15000);
+        }
+    }
+
+    private static void VerifyHeartbeatsWithBlockedConsole()
+    {
+        string folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "blocked-output-" + Guid.NewGuid());
+        TextWriter stdout = Console.Out;
+        var blocked = new BlockedConsole();
+        var watch = Stopwatch.StartNew();
+        try
+        {
+            Console.SetOut(blocked);
+            Equal("offline stream exits successfully", 0, SideScreenStreamApp.Main(new[] {
+                "--dry-run", "--sample", "--frames", "2", "--interval-ms", "10", "--preview-dir", folder }));
+            Equal("the log worker reached the blocked writer", true, blocked.Entered.IsSet);
+            Equal("heartbeats reach the last frame while stdout is blocked", true,
+                File.ReadAllText(Path.Combine(folder, "stream-heartbeat.json")).Contains("\"frame\": 2"));
+            Equal("the stream exits before stdout unblocks", true, watch.ElapsedMilliseconds < 10000);
+        }
+        finally
+        {
+            blocked.Release.Set();
+            Console.SetOut(stdout);
+            if (Directory.Exists(folder)) Directory.Delete(folder, true);
+        }
+        Console.WriteLine("PASS two dry-run heartbeats reached disk with stdout blocked");
     }
 
     private static void VerifyMetricsFetchTotalDeadline()

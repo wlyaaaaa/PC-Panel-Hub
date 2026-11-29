@@ -27,9 +27,9 @@ PC Panel Hub is intentionally split into small local processes:
    - Prevents heavy process sampling from blocking the 1s main snapshot loop.
 
 4. `TURZX.SideScreen.Stream.exe`
-   - Fetches snapshots under an independent render-loop wall-clock deadline covering
-     headers and the complete body, then reuses the last good snapshot if metrics are
-     slow or stall mid-response. The deadline does not depend on an HTTP timer callback.
+   - Polls metrics in the background with a wall-clock deadline covering headers and
+     the complete body. Rendering takes the latest snapshot immediately, showing cached
+     values on a failed poll or an unavailable state before the first snapshot.
    - Renders 480x1920 bitmaps with `System.Drawing`.
    - Keeps verified command `200` as the conservative 3-second mode.
    - Provides an explicit hybrid candidate for the required 1Hz clock: vendor-shaped
@@ -45,6 +45,8 @@ PC Panel Hub is intentionally split into small local processes:
    - Writes the diagnostic PNG on a low-priority, single-flight background worker after
      the frame send. Slow PNG encoding or file replacement can be dropped, but cannot
      block the live panel stream.
+   - Publishes the latest heartbeat atomically and sends timing logs through a separate
+     bounded queue. A blocked launcher log pipe does not stop heartbeats or frames.
 
 5. `StartSideScreenStack.ps1`
    - Starts/stops the full stack.
@@ -76,7 +78,9 @@ their timestamps are null.
 - Main metrics sampling target: `1000ms`. Sources that are too expensive or inherently
   slower (notably top-process ranking and some TimeAudit data) keep their own `3s` cadence.
 - Hybrid rendering is forced to `1000ms`; typical command-204 host writes are tens of
-  milliseconds and have a dedicated `900ms` bound. This is the installed **1 Hz**
+  milliseconds. The `900ms` threshold bounds work before a write starts. Each in-flight
+  header or body write has `2250ms` to cover the configured `2000ms` driver timeout and
+  return its result. This is the installed **1 Hz**
   default. The verified command-200-only path remains an explicit **3-second compatibility fallback**,
   leaving COM7 idle headroom after the measured ~2.3s send.
 - After every process/watchdog start, frames **60, 120, and 180** rebuild the serial
@@ -88,17 +92,15 @@ their timestamps are null.
   sender alive for minutes.
 - Stream heartbeats include transport mode, per-frame transport, whether a send was attempted,
   its duration, the configured recovery interval, and the latest full-frame number. The
-  watchdog also rejects send, frame, period, and overdue/mismatched recovery baselines, so
-  a process that is alive but no longer meeting the host-side panel contract is not treated
-  as healthy.
+  watchdog checks that frame progress continues and that baselines arrive on schedule.
+  Slow sends and periods are diagnostic while frame progress continues.
 - The header clock is rendered from local Beijing time in the C# renderer, not from the metrics snapshot cache.
 - A successful host write is not a device ACK. Physical 1Hz/freeze acceptance remains a
   visual hardware check until the vendor exposes a trustworthy panel-status response; the
   900-frame redraw limits time between host attempts, not proven physical outage duration.
-- Metrics fetches use a dedicated worker plus a caller-owned wall-clock deadline for the
+- Metrics fetches use a dedicated worker with a wall-clock deadline for the
   complete HTTP response, including a stalled body, and cap the buffered payload at 4 MiB.
-  Cancellation is requested out of band after the render loop has already failed closed
-  to its cached snapshot. Stale hardware values are preferable to a visibly stalled screen.
+  Cancellation is requested out of band while the stream continues to render.
 - Top process ranking refresh: `3s`.
 - Weather refresh: cached and much slower.
 - Data trust log write: throttled to avoid high-frequency disk writes.
