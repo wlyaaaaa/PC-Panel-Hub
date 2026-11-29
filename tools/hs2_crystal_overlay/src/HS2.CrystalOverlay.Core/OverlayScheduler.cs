@@ -34,6 +34,8 @@ public sealed class OverlayScheduler
             return true;
         }
 
+        if (request.ValidUntil <= now) return false;
+
         var policy = OverlayPolicies.For(request.Kind, request.Source);
         if (!IsDismissible(request.Kind))
         {
@@ -78,7 +80,7 @@ public sealed class OverlayScheduler
             preservesOrderingIdentity
                 ? existingItem!.PublishedAt
                 : now,
-            null,
+            request.ValidUntil,
             publishSequence);
 
         if (usesVisibleTimer)
@@ -265,10 +267,11 @@ public sealed class OverlayScheduler
     {
         foreach (var eventId in items
                      .Where(pair =>
-                         UsesVisibleTimer(pair.Value.Policy) &&
-                         !IsStackedNotification(pair.Value.Policy) &&
-                         now - pair.Value.PublishedAt >=
-                             MaximumQueuedDeferredCardAge)
+                         pair.Value.Request.ValidUntil <= now ||
+                         (UsesVisibleTimer(pair.Value.Policy) &&
+                          !IsStackedNotification(pair.Value.Policy) &&
+                          now - pair.Value.PublishedAt >=
+                              MaximumQueuedDeferredCardAge))
                      .Select(pair => pair.Key)
                      .ToArray())
         {

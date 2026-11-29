@@ -58,7 +58,7 @@ OLED 防烧屏微位移。
 | 网易云歌曲、歌手、封面、双语歌名 | 网易云当前播放窗口、播放列表、音频会话 | 播放时以紧凑卡片常驻，切歌扩展 8 秒；不显示无法可靠同步的歌词、进度条或已播/总时长 |
 | Steam 游戏名称、封面、当前时长、退出总结 | Steam 本地清单和进程日志 | 游戏运行时常驻；启动时间统一换算为中国标准时间并标注 `UTC+8`；退出总结累计可见 60 秒；不显示 FPS |
 | 耳机/音箱切换、网络断开/恢复 | Windows 默认音频端点、Windows 网络连通状态 | 显示 12 秒；首次读取只建立基线，切换输出设备时显示设备名；网络断开须连续三次确认 |
-| 手机电量、充电状态 | 与通知共用唯一的手机桥客户端 | 手机桥每 5 秒经现有 v1 `hello` / `status` 帧提供标准 `battery={level,charging,read_at}`；按采样时间判断 15 秒新鲜度，同值新采样仍更新；断线、无数据或坏读数即清除 |
+| 手机电量、充电状态 | 与通知共用唯一的手机桥客户端 | 手机桥经现有 v1 `hello` / `status` 帧提供标准 `battery={level,charging,read_at}`；新采样即使同值也续期，浮层按采样时间满 15 秒停显；断线、无数据或坏读数立即清除 |
 | 普通通知、来电、动态状态、跨设备传输 | 电脑上的手机桥（PCConfig）经本机命名管道 `\\.\pipe\pcconfig-phone-bridge` 推送 | 每行一条 UTF-8 JSON：连上先收 hello，再收最近 5 分钟重放，之后实时；按手机桥 `id` 去重；正文只在内存。管道不存在或断开时显示常驻“手机桥未连接”，按 2/10/30 秒退避重连，hello 为 connected 后撤销；无正文占位通知过滤、60 秒普通卡片和 5 分钟活动失联保护保持原规则 |
 | 手机验证码 | 手机桥通知 | 优先用消息里的 `code`；为空时只在验证码语义明确时提取最新 4–8 位数字；卡片只居中显示验证码数字，不显示标签、来源或其他正文；显示 15 个可见秒 |
 
@@ -124,7 +124,7 @@ pwsh -NoProfile -File tools/hs2_crystal_overlay/Install-HS2Overlay.ps1 `
 发布脚本按 SDK 生成的包文件清单复制资源和依赖，并逐文件核对哈希；拒绝覆盖已有
 目录。每次更新换一个新目录名，不能把 `dotnet clean` 会清理的位置用于安装。
 安装沿用原包身份、通知权限及本地设置，采用未签名应用布局注册；不是生成签名 MSIX。
-此次包版本为 `1.0.0.9`；后续发布继续递增 `Package.appxmanifest` 的版本号。
+此次包版本为 `1.0.0.11`；后续发布继续递增 `Package.appxmanifest` 的版本号。
 构建时沿主机配置将 NuGet 包、HTTP、Scratch 和 CLI Home 缓存放在 E 盘短路径；过长路径会导致 .NET Framework XAML 编译器无法加载 interop DLL。
 布局注册采用微软的 [Add-AppxPackage -Register](https://learn.microsoft.com/en-us/powershell/module/appx/add-appxpackage)；不先卸载旧包，以免清除其应用数据。
 目标机器需已有 .NET 10 桌面运行时、Windows App Runtime 2.3 和应用开发注册支持。
@@ -203,6 +203,11 @@ pwsh -NoProfile -File tools/hs2_crystal_overlay/Install-HS2Overlay.ps1 `
 - 若已绑定的 LIAN LI 设备出现 Code 10，watchdog 立即失败关闭并给出断电后检查
   HS2 USB 排针、线缆和辅助供电的提示；不会自动重启 Hub、移除设备或扫描 PnP，
   也不会形成重试循环。
+- 已绑定的 Code 10 或专用 Hub 端口 2 确认停在 Boot ROM 时，看门狗把状态写到
+  本机 `out/hs2-owner-action.json`，由现有实况写入口挂一条「要你做」。先完全关机并
+  断电约 30 秒，仍有故障再断电检查排针、线缆两端和辅助供电。同一次故障合用一条。
+  当前显示绑定和 Windows 桌面路径重新验证通过，且该浮层进程写出了晚于故障的新刷新，
+  原事项才自动关闭。睡眠、找不到设备和旧快照不会触发关闭。
 
 截图、运行日志、通知正文、设备标识、生成二进制和厂商文件不得提交到公开
 仓库。

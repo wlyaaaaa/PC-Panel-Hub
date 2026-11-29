@@ -28,17 +28,24 @@ public sealed class PhoneBridgeNotificationTests
                     v = 1, kind, status = "connected", transport,
                     battery = new { level = 42, charging = true, read_at = readAt.ToOffset(TimeSpan.FromHours(8)) },
                 }));
-            await Send("hello", DateTimeOffset.UtcNow.AddSeconds(-14), "unknown-source");
+            var firstRead = DateTimeOffset.UtcNow.AddSeconds(-14);
+            await Send("hello", firstRead, "unknown-source");
             await Until(() => events.Any(e => e.Kind == OverlayKind.PhoneBattery));
             var battery = Assert.Single(events, e => e.Kind == OverlayKind.PhoneBattery);
             Assert.Equal("42%", battery.Title);
             Assert.True(battery.Visual?.IsCharging);
             Assert.Equal(OverlaySource.PhoneBridge, battery.Source);
-            await Send("status", DateTimeOffset.UtcNow, "future-source");
-            // The first sample would expire here; a same-value sample must refresh its evidence time.
-            await Task.Delay(TimeSpan.FromSeconds(2), stop.Token);
-            Assert.Single(events, e => e.Kind == OverlayKind.PhoneBattery);
-            Assert.True(events.Last(e => e.Kind == OverlayKind.PhoneBattery).IsActive);
+            var refreshedAt = DateTimeOffset.UtcNow;
+            await Send("status", refreshedAt, "future-source");
+            await Until(() => events.Count(e => e.Kind == OverlayKind.PhoneBattery && e.IsActive) == 2);
+            var renewed = events.Last(e => e.Kind == OverlayKind.PhoneBattery);
+            Assert.Equal(battery.Title, renewed.Title);
+            Assert.Equal(battery.Visual, renewed.Visual);
+            var scheduler = new OverlayScheduler();
+            Assert.True(scheduler.Publish(battery, refreshedAt));
+            Assert.True(scheduler.Publish(renewed, refreshedAt));
+            Assert.Single(scheduler.GetFrame(firstRead.AddSeconds(16)).DirectItems);
+            Assert.Empty(scheduler.GetFrame(refreshedAt.AddSeconds(16)).DirectItems);
             await writer.WriteLineAsync("{\"v\":1,\"kind\":\"status\",\"status\":\"connected\",\"battery\":null}");
             await Until(() => events.Any(e => e.Kind == OverlayKind.PhoneBattery && !e.IsActive));
         }

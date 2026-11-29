@@ -11,6 +11,7 @@ public sealed class PhoneBridgeNotificationClient(
 {
     private const string ConnectionEventId = "phone-bridge-connection";
     private static readonly TimeSpan Retention = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan BatteryMaximumAge = TimeSpan.FromSeconds(15);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -116,7 +117,7 @@ public sealed class PhoneBridgeNotificationClient(
     {
         var now = DateTimeOffset.UtcNow;
         if (battery is not null && PhoneBatterySelection.Select(
-                battery, now, TimeSpan.FromSeconds(15)) is null) ClearBattery();
+                battery, now, BatteryMaximumAge) is null) ClearBattery();
         var stale = recent.Where(pair => pair.Value.CreationTime < now - Retention)
             .Select(pair => pair.Key).ToArray();
         foreach (var id in stale) recent.Remove(id);
@@ -156,14 +157,17 @@ public sealed class PhoneBridgeNotificationClient(
         {
             reading = PhoneBatterySelection.Select(
                 new PhoneBatteryReading(percentage, charging.GetBoolean(), true, observedAt),
-                DateTimeOffset.UtcNow, TimeSpan.FromSeconds(15));
+                DateTimeOffset.UtcNow, BatteryMaximumAge);
         }
         if (reading is null) { ClearBattery(); return; }
-        var changed = battery?.Percentage != reading.Percentage || battery?.IsCharging != reading.IsCharging;
+        if (battery == reading) return;
         battery = reading;
-        if (changed) publish(OverlayRequest.Active(
+        publish(OverlayRequest.Active(
             "phone-battery", OverlayKind.PhoneBattery, OverlaySource.PhoneBridge,
-            $"{reading.Percentage}%", visual: new OverlayVisualData(IsCharging: reading.IsCharging)));
+            $"{reading.Percentage}%", visual: new OverlayVisualData(IsCharging: reading.IsCharging)) with
+        {
+            ValidUntil = reading.ObservedAt + BatteryMaximumAge,
+        });
     }
 
     private void ClearBattery()
