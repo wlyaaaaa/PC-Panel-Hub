@@ -44,14 +44,13 @@ the task remains running without creating a visible console at interactive logon
 The watchdog starts the render stack and coordinates both auxiliary displays across
 Windows power transitions. HS2 uses a preserve-current-mode safety policy: every
 new startup and resume epoch keeps the controller mode that firmware and Windows
-successfully enumerated. An existing Windows secondary controller (`17104897`) is
-verified in place and is never demoted before its AD23/LED binding and overlay are
-accepted. An existing native controller (`17104896`) is kept lit for a configurable
+successfully enumerated. A healthy Windows secondary controller (`17104897`) is
+verified in place. An existing native controller (`17104896`) is kept lit for a configurable
 30-second stabilization window and then receives exactly one promotion request to
 Windows secondary-display mode. If neither controller is present, no mode request
 is sent. This prevents repeated Windows/GPU display-topology rebuilds.
 
-Before any L-Connect request, the watchdog also proves that the previously bound
+Before ordinary L-Connect activation, the watchdog proves that the previously bound
 dedicated hub owns exactly one normal `A068` or `AD23` controller endpoint. A
 missing endpoint or an exact `A108:EAEF` boot-ROM identity on hub port two enters
 a read-only wait state: no mode command, service restart, hub reset, device
@@ -96,7 +95,7 @@ explicit 3-second compatibility fallback and is never selected automatically.
 
 | Windows state | LIAN LI HS2 curved OLED | TURZX case panel |
 | --- | --- | --- |
-| Active | 保留开机已成功枚举的模式：已有 `17104897` 时原位验证 AD23+绑定并启动完整浮层；已有 `17104896` 时保持点亮，稳定 30 秒后仅一次尝试 Windows secondary-display；两者都没有时不发送模式切换 | stream running at the configured brightness (`170` by default) |
+| Active | 健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，未恢复再提醒断电。 | stream running at the configured brightness (`170` by default) |
 | Suspend | offline clock and screen output off in the current controller mode | the owned stream releases COM and command `123` sets brightness to `0` |
 | Shutdown/restart, including Windows Update restart | System shutdown script turns off the offline clock and screen output if the controller is healthy | System shutdown script sets brightness to `0` |
 | Boot, before logon | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |
@@ -106,6 +105,10 @@ The ordinary-window preservation policies run independently of secondary-mode ac
 On resume, HS2 keeps whichever valid controller mode is already present. Only a
 native controller enters the stabilization window before one Windows-secondary
 promotion; an existing verified secondary controller remains secondary.
+The bound display interface's Code 10 is the exception. With the dedicated USB peers
+healthy and exactly one Windows-secondary controller reported by L-Connect, the watchdog
+requests native mode once and waits up to three minutes for the Windows display and
+overlay to recover. A failed or repeated Code 10 leaves the existing cold-power-cycle reminder.
 The TURZX brightness is restored before streaming starts.
 
 The HS2 policy never changes the physical primary display or the Sunshine MTT1337

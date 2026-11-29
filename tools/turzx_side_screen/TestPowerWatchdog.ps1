@@ -1631,6 +1631,14 @@ try {
         Status = "OK"
         ProblemCode = 0
     }
+    $composite = [pscustomobject]@{InstanceId=$validBinding.DisplayInstanceId; ParentInstanceId=$validHub.InstanceId; Present=$true; Status='OK'; ProblemCode=0; LocationInfo='Port_#0002'}
+    $failedInterface = [pscustomobject]@{InstanceId=$validBinding.DisplayInterfaceInstanceId; ParentInstanceId=$composite.InstanceId; Present=$true; Status='Error'; ProblemCode=10}
+    $led = [pscustomobject]@{InstanceId=$validBinding.LedInstanceId; ParentInstanceId=$validHub.InstanceId; Present=$true; Status='OK'; ProblemCode=0; LocationInfo='Port_#0003'}
+    foreach ($port in 'Port_#0003','Port_#0004') {
+        $led.LocationInfo = $port
+        $readiness = Get-HS2ControllerReadiness -BindingPath $nativeLConnectBindingPath -Snapshot ([pscustomobject]@{Devices=@($nativeRecoveryHub,$composite,$failedInterface,$led)})
+        if ($readiness.Action -ne 'Wait' -or $readiness.CanSwitchToNative -ne ($port -eq 'Port_#0003')) { throw 'Code10 mode recovery needs the exact failed interface and healthy bound peers on their ports.' }
+    }
     $nativeA068Endpoint = [pscustomobject]@{
         InstanceId = "USB\VID_1CBE&PID_A068\native-hs2-controller"
         ParentInstanceId = $validHub.InstanceId
@@ -2575,7 +2583,61 @@ if ($promotionText -notmatch '(?s)-NativeActive\s+\$script:hs2NativeDisplayState
     throw "HS2 secondary promotion must be gated by a verified native 17104896 state."
 }
 if ($watchdogText -match [regex]::Escape('-EnableSecondaryScreen:$false')) {
-    throw "The production watchdog must never demote the HS2 Windows secondary mode to the native L3 theme."
+    throw "Only the bounded Code10 recovery branch may request native mode."
+}
+
+& {
+    foreach ($name in 'Set-ActiveDisplayState','Invoke-HS2ActiveMaintenance','Invoke-HS2InitialActiveMaintenance','Write-HS2Code10FailClosedWarning',
+        'Invoke-HS2Code10ModeRecovery','Set-HS2PreservedActiveState','Set-HS2NativeStateFromResult',
+        'Invoke-HS2SecondaryPromotion','Invoke-HS2OverlayHealthCheck') {
+        . ([scriptblock]::Create((Get-WatchdogFunctionText $name)))
+    }
+    $HS2ActiveRetrySeconds=15; $HS2SecondaryPromotionGraceSeconds=30; $HS2OverlayRetrySeconds=30; $LConnectServicePort=11021
+    $hs2UsbTopologyBindingPath='fixture-binding'; $hs2OwnerActionStatePath='fixture-receipt'; $hs2OverlaySnapshotPath='fixture-overlay'
+    $script:hs2OverlayLastAttemptUtc=[DateTime]::MinValue; $script:hs2OverlayWasRunning=$false; $script:hs2Code10LastSignature=$null
+    $calls=[System.Collections.Generic.List[string]]::new()
+    function Write-WatchdogLog($Message) {}
+    function Get-HS2ControllerReadiness($BindingPath) {
+        switch ($script:hs2FixtureMode) {
+            'native' { [pscustomobject]@{Action='Ready';EndpointInstanceId='USB\VID_1CBE&PID_A068\fixture'} }
+            'code10' { [pscustomobject]@{Action='Wait';Reason='bound-lian-li-code10-fail-closed';EndpointInstanceId=$null;CanSwitchToNative=$true} }
+            'missing' { [pscustomobject]@{Action='Wait';Reason='bound-controller-endpoint-missing';EndpointInstanceId=$null} }
+        }
+    }
+    function Get-HS2Controller($ServicePort,[switch]$RequireUnique) {
+        if (-not $RequireUnique) { throw 'Mode recovery must require a unique controller.' }
+        [pscustomobject]@{IsSecondaryScreen=$true;DevicePath='USB#VID_1A86&PID_AD23#fixture'}
+    }
+    function Invoke-HS2DeviceRequest($DevicePath,$Type,$Body,$ServicePort) {
+        if ($Type -cne 'SetSecondaryScreen' -or $Body -ne $false) { throw 'Unexpected recovery command.' }
+        $calls.Add('native'); throw 'Simulated HTTP timeout after dispatch'
+    }
+    function Invoke-HS2PowerState($State,$ServicePort,[switch]$EnableSecondaryScreen) {
+        if ($EnableSecondaryScreen) { $calls.Add('promote') }
+        [pscustomobject]@{Verified=$true;InitialControllerType=17104896;ControllerType=17104896+[int]$EnableSecondaryScreen.IsPresent}
+    }
+    function Set-HS2VerifiedSecondaryState($Result,$Reason) { $script:hs2DisplayStateActive=$true; $script:hs2OverlayRebindRequired=$false }
+    function Get-HS2OverlayProcess { [pscustomobject]@{Id=91;SessionId=1;StartTime=[DateTime]::Now} }
+    function Test-HS2OverlayRefreshed($Path,$After,$Now) { $true }
+    function Publish-HS2OwnerActionState($Path,$State,$Snapshot,$Process) { $calls.Add($State) }
+
+    $script:hs2FixtureMode='missing'; Set-ActiveDisplayState -Reason 'startup'
+    $script:hs2SecondaryLastAttemptUtc=[DateTime]::UtcNow
+    $script:hs2FixtureMode='code10'; $script:hs2NativeLastAttemptUtc=[DateTime]::MinValue; Invoke-HS2ActiveMaintenance
+    $script:hs2NativeLastAttemptUtc=[DateTime]::MinValue
+    Invoke-HS2ActiveMaintenance
+    if (($calls -join ',') -cne 'native') { throw 'One pending Code10 must dispatch once and wait through an HTTP timeout.' }
+    $script:hs2FixtureMode='native'; $script:hs2NativeLastAttemptUtc=[DateTime]::MinValue
+    Invoke-HS2ActiveMaintenance
+    $script:hs2NativeStableSinceUtc=[DateTime]::UtcNow.AddSeconds(-31); Invoke-HS2ActiveMaintenance; Invoke-HS2OverlayHealthCheck
+    if (($calls -join ',') -cne 'native,promote,recovered' -or $script:hs2Code10Recovery -ne 'finished') { throw 'Recovery must promote after native and verify the overlay without opening a card.' }
+    $script:hs2DisplayStateActive=$false; $script:hs2NativeDisplayStateActive=$false; $script:hs2NativeLastAttemptUtc=[DateTime]::MinValue
+    $script:hs2FixtureMode='code10'; Invoke-HS2ActiveMaintenance
+    if (($calls -join ',') -cne 'native,promote,recovered,code10') { throw 'A second Code10 in one epoch must only open the reminder.' }
+    $calls.Clear(); Set-ActiveDisplayState -Reason 'resume'; $script:hs2Code10DeadlineUtc=[DateTime]::UtcNow.AddSeconds(-1)
+    $script:hs2FixtureMode='missing'; $script:hs2NativeLastAttemptUtc=[DateTime]::MinValue; Invoke-HS2ActiveMaintenance
+    if (($calls -join ',') -cne 'native,code10') { throw 'A new epoch permits one request and expiry must open the reminder even if the endpoint disappeared.' }
+    Write-Host 'HS2 Code10 mock passed: one timeout-tolerant request, native promotion with no card, recurrence and expiry open a card.'
 }
 
 $maintenanceText = Get-WatchdogFunctionText -Name "Invoke-HS2ActiveMaintenance"
