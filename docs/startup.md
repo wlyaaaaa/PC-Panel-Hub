@@ -61,23 +61,23 @@ L-Connect activation without restarting the watchdog.
 
 For high-load resilience, the watchdog and stream run at `AboveNormal` priority and
 the serial write worker runs at `Highest`, without using realtime process priority.
-Full-frame writes are bounded to 10 seconds; hybrid delta writes are bounded to
-900 ms. The first send failure causes the
-worker to exit and reopen under the watchdog. Heartbeat timing checks also reject a
-live-but-stalled process. Diagnostic preview encoding is asynchronous and never sits
-on the COM7 send path.
+Full-frame writes default to a 10-second wait. Hybrid delta work before serial I/O
+has a 900 ms default budget. Once a header or body write starts, it can finish within
+the 2,000 ms driver timeout plus 250 ms for the result to return. A native endpoint
+error or a write still blocked at its deadline goes through the existing exact-port
+watchdog recovery. The launcher reuses a verified build on ordinary restarts when
+the compiler, references, options, source content, and executable still match.
 
 Command-204 payload generation uses a direct linear BGRA scan instead of the
 vendor helper's obfuscated per-pixel dispatcher. The byte layout, including the
 single-pixel and end-of-frame cases, remains compatible with the local vendor
-helper; `TestDiffPayload.ps1` compares the effective payload bytes offline. This
-does not extend the 900 ms budget or prove that the physical panel refreshed.
+helper; `TestDiffPayload.ps1` compares the effective payload bytes offline.
 Send diagnostics include phase UTC boundaries, snapshot-read UTC, and the native
 thread ID sampled by the send worker. CPU and wall-clock endpoints are sampled
 sequentially, not atomically. Bounded-call diagnostics retain thread-start and
 Join boundaries; a successful DIFF whose total send time exceeds 900 ms also
 logs conversion time and the bounded-call time separately. Total send time
-includes conversion, whereas the unchanged Join budget starts after worker start.
+includes conversion. Heartbeat `fetch_ms` measures the last background poll.
 Stack-stop diagnostics record the worker PID and elapsed time around policy
 loading, process discovery and exit checks to locate a total stop timeout.
 The stop path avoids runtime compilation and retains completion checks through the built-in .NET process API.
