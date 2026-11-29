@@ -396,6 +396,8 @@ namespace TURZX.SideScreen
 
         public sealed class DiffSession : IDisposable
         {
+            private const int NativeWriteTimeoutMs = 2000;
+            private const int NativeWriteCompletionMs = NativeWriteTimeoutMs + 250;
             private readonly string _root;
             private readonly object _driver;
             private readonly object _serial;
@@ -414,9 +416,15 @@ namespace TURZX.SideScreen
             private CalculationBoundary _diffCalculationBoundary;
             private readonly SerialFailureEvidence _serialFailureEvidence;
             private bool _completedSendFailed;
-            private volatile bool _diffWriteActive;
+            private volatile DiffWrite _diffWrite;
             internal bool EndpointUnresponsive { get; private set; }
             internal bool CanReopenAfterFailure { get { return !_abandoned && _completedSendFailed; } }
+
+            private sealed class DiffWrite
+            {
+                internal readonly long StartedAt = Stopwatch.GetTimestamp();
+                internal volatile bool Completed;
+            }
 
             [StructLayout(LayoutKind.Sequential)]
             private struct CommTimeouts
@@ -428,7 +436,7 @@ namespace TURZX.SideScreen
             [DllImport("kernel32.dll", SetLastError = true)]
             private static extern bool SetCommTimeouts(Microsoft.Win32.SafeHandles.SafeFileHandle handle, ref CommTimeouts value);
 
-            private void ConfigureNativeWriteTimeout()
+            private void ConfigureNativeWriteTimeout(Action<string> log)
             {
                 const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
                 object stream = _serial.GetType().GetFields(fields)
@@ -441,13 +449,13 @@ namespace TURZX.SideScreen
                 after = before;
                 // RJCP 2.4's independent 500ms driver deadline kills its I/O
                 // thread on error 121. Allow a brief USB stall without doing so.
-                after.WriteConstant = 2000;
+                after.WriteConstant = NativeWriteTimeoutMs;
                 after.WriteMultiplier = 0;
                 if (!SetCommTimeouts(handle, ref after) || !GetCommTimeouts(handle, out after))
                     throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-                if (after.WriteConstant != 2000 || after.WriteMultiplier != 0)
+                if (after.WriteConstant != NativeWriteTimeoutMs || after.WriteMultiplier != 0)
                     throw new InvalidOperationException("Native serial write timeout readback failed.");
-                Console.WriteLine("serial native write timeout: " + before.WriteConstant + " -> " + after.WriteConstant + "ms; read timeouts preserved");
+                (log ?? Console.WriteLine)("serial native write timeout: " + before.WriteConstant + " -> " + after.WriteConstant + "ms; read timeouts preserved");
             }
 
             private sealed class CalculationBoundary
@@ -572,7 +580,7 @@ namespace TURZX.SideScreen
                 public readonly uint NativeThreadId = GetCurrentThreadId();
             }
 
-            public DiffSession(string root, string comPort, string devCode)
+            public DiffSession(string root, string comPort, string devCode, Action<string> log = null)
             {
                 if (string.IsNullOrWhiteSpace(root))
                 {
@@ -617,7 +625,7 @@ namespace TURZX.SideScreen
                         throw new InvalidOperationException("TURZX serial helper could not open " + comPort);
                     }
 
-                    ConfigureNativeWriteTimeout();
+                    ConfigureNativeWriteTimeout(log);
 
                     _sendFull = driverType.GetMethod("\u8A54", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(byte[]), typeof(int), typeof(bool) }, null);
                     if (_sendFull == null)
@@ -805,6 +813,7 @@ namespace TURZX.SideScreen
                 // Until the worker publishes its own samples, its phase and
                 // native identity are unknown; never substitute the caller's.
                 _sendProgress = null;
+                _diffWrite = null;
                 if (!calculationPrepared) Interlocked.Exchange(ref _diffCalculationBoundary, new CalculationBoundary());
                 _completedSendFailed = false;
                 Exception workerError = null;
@@ -845,12 +854,14 @@ namespace TURZX.SideScreen
 
                 DateTime joinStartUtc = DateTime.UtcNow;
                 Stopwatch joinWatch = Stopwatch.StartNew();
-                bool joined = worker.Join(timeoutMs);
+                bool diff = operation == "DIFF";
+                long effectiveTimeoutMs;
+                bool writeTimedOut;
+                bool joined = JoinSend(worker, diff, timeoutMs, joinWatch, out effectiveTimeoutMs, out writeTimedOut);
                 // Preserve abandonment before diagnostics can throw: a writer
                 // that timed out must never have its COM object closed/reused.
                 if (!joined) _abandoned = true;
-                bool diff = operation == "DIFF";
-                EndpointUnresponsive = (!joined && diff && _diffWriteActive) ||
+                EndpointUnresponsive = writeTimedOut ||
                     (joined && workerError != null && (IsEndpointError(workerError, diff) ||
                     (_serialFailureEvidence != null && _serialFailureEvidence.HasFailedIoSince(startedAt))));
                 if (EndpointUnresponsive) _abandoned = true;
@@ -873,7 +884,7 @@ namespace TURZX.SideScreen
                     // Never close or reuse a serial object while its writer may
                     // still be blocked. The caller exits this process; Windows
                     // then releases the abandoned COM handle atomically.
-                    message = operation + " TIMEOUT after " + timeoutMs + " ms; " + timing + "; " + progress;
+                    message = operation + " TIMEOUT after " + effectiveTimeoutMs + " ms; " + timing + "; " + progress;
                     return false;
                 }
 
@@ -889,6 +900,32 @@ namespace TURZX.SideScreen
                 // caller scheduling. Retain the same verdict and report its
                 // actual boundaries rather than treating elapsed time as cause.
                 message = operation + " OK; " + timing + "; " + progress;
+                return true;
+            }
+
+            private bool JoinSend(Thread worker, bool diff, int timeoutMs, Stopwatch joinWatch,
+                out long effectiveTimeoutMs, out bool writeTimedOut)
+            {
+                effectiveTimeoutMs = timeoutMs;
+                writeTimedOut = false;
+                int waitMs = timeoutMs;
+                while (!worker.Join(waitMs))
+                {
+                    DiffWrite write = diff ? _diffWrite : null;
+                    if (write == null) return worker.Join(0);
+
+                    // The header and body each get the native deadline from entry,
+                    // plus time for Windows and the vendor worker to return it.
+                    long elapsed = (long)((Stopwatch.GetTimestamp() - write.StartedAt) * 1000.0 / Stopwatch.Frequency);
+                    long remaining = NativeWriteCompletionMs - elapsed;
+                    effectiveTimeoutMs = Math.Max(effectiveTimeoutMs, joinWatch.ElapsedMilliseconds + remaining);
+                    waitMs = (int)Math.Max(0, remaining);
+                    if (waitMs > 0) continue;
+                    if (worker.Join(0)) return true;
+                    if (write != _diffWrite) continue;
+                    writeTimedOut = !write.Completed;
+                    return false;
+                }
                 return true;
             }
 
@@ -997,9 +1034,14 @@ namespace TURZX.SideScreen
 
             private void InvokeDiffWrite(MethodInfo method, object[] args)
             {
-                _diffWriteActive = true;
-                try { method.Invoke(_serial, args); }
-                finally { _diffWriteActive = false; }
+                var write = new DiffWrite();
+                _diffWrite = write;
+                try
+                {
+                    ThrowIfDisposed();
+                    method.Invoke(_serial, args);
+                }
+                finally { write.Completed = true; }
             }
 
             public void Dispose()
