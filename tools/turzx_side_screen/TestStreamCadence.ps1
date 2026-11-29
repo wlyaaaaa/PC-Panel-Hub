@@ -401,7 +401,7 @@ public static class TestStreamCadenceProgram
     {
         Type sessionType = typeof(TurzxHelperSender.DiffSession);
         var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        foreach (string phase in new[] { "diff-calculate", "command-204-header", "command-204-body", "vendor-device-error" })
+        foreach (string phase in new[] { "diff-calculate", "slow-header-and-body", "command-204-header", "command-204-body", "native-121", "vendor-device-error" })
         {
             var session = (TurzxHelperSender.DiffSession)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(sessionType);
             var writer = new FakeDiffWriter();
@@ -411,12 +411,24 @@ public static class TestStreamCadenceProgram
             using (var release = new ManualResetEvent(false))
             {
                 Thread worker = null;
+                Stopwatch blockedWrite = null;
                 writer.BeforeWrite = delegate(string current)
                 {
+                    if (phase == "slow-header-and-body")
+                    {
+                        Thread.Sleep(1250);
+                        return;
+                    }
+                    if (phase == "native-121" && current == "command-204-body")
+                    {
+                        Thread.Sleep(1200);
+                        throw new System.ComponentModel.Win32Exception(121, "driver-write-timeout");
+                    }
                     if (phase == "vendor-device-error" && current == "command-204-header")
                         throw new System.IO.IOException("Device Error") { Source = "UsbMonitorL" };
                     if (current != phase) return;
                     worker = Thread.CurrentThread;
+                    blockedWrite = Stopwatch.StartNew();
                     release.WaitOne(5000);
                 };
                 Action<string> diagnostic = delegate(string current)
@@ -428,17 +440,26 @@ public static class TestStreamCadenceProgram
                 string message;
                 try
                 {
-                    bool calculated = phase == "diff-calculate";
-                    Equal("calculation pause preserves port; blocked serial still times out " + phase, calculated,
+                    bool succeeds = phase == "diff-calculate" || phase == "slow-header-and-body";
+                    var sendWatch = Stopwatch.StartNew();
+                    Equal("calculation pause and slow successful writes preserve port " + phase, succeeds,
                         session.SendDiffWithTimeout(new byte[64], new byte[64], 0, false, false, 900, out result, out message));
-                    Equal("unsafe serial sessions are abandoned " + phase, !calculated,
+                    sendWatch.Stop();
+                    Equal("unsafe serial sessions are abandoned " + phase, !succeeds,
                         sessionType.GetField("_abandoned", flags).GetValue(session));
                     Equal("unsafe serial sessions cannot be reopened", false, session.CanReopenAfterFailure);
-                    Equal("only a blocked or failed actual write marks the endpoint unresponsive " + phase, !calculated, session.EndpointUnresponsive);
+                    Equal("only a blocked or failed actual write marks the endpoint unresponsive " + phase, !succeeds, session.EndpointUnresponsive);
                     Contains("actual calculation returned before serial deadline", "diffCalculationReturnObserved=True", message);
-                    if (calculated) Equal("long calculation still sends", true, writer.Finished);
+                    if (succeeds) Equal("successful send writes both header and body", true, writer.Finished);
                     else if (phase == "vendor-device-error") Contains("vendor header error survives reflection", "Source=UsbMonitorL HResult=0x80131620 Message=Device Error", message);
-                    else Contains("serial I/O keeps 900ms deadline", "DIFF TIMEOUT after 900 ms", message);
+                    else if (phase == "native-121") Contains("actual native timeout can return after 900ms", "NativeErrorCode=121", message);
+                    else
+                    {
+                        Contains("a stuck actual write still times out", "DIFF TIMEOUT after ", message);
+                        Contains("timeout points to the blocked serial phase", "phase=" + phase + " ", message);
+                        Equal("allow the 2000ms driver deadline first", true, blockedWrite.ElapsedMilliseconds >= 2000);
+                    }
+                    Console.WriteLine("serial injection: {0} elapsedMs={1} endpointFault={2}", phase, sendWatch.ElapsedMilliseconds, session.EndpointUnresponsive);
                 }
                 finally
                 {
