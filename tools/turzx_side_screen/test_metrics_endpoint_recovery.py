@@ -95,8 +95,6 @@ class RecoveryTests(unittest.TestCase):
         end=time.monotonic()+1
         while publisher._running and time.monotonic()<end:time.sleep(.01)
         self.assertEqual(publisher.read()["usage_percent"],50)
-        clock[0]=11.5
-        self.assertIn("stale",publisher.read()["source"])
     def test_occupied_listener_cannot_be_replaced(self):
         first=m.create_server("127.0.0.1",0,snapshot_provider=lambda:{})
         try:

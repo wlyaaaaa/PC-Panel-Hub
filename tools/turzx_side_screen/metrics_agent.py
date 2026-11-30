@@ -48,6 +48,7 @@ DEFAULT_LHM_SENSOR_URLS = (
 )
 LHM_SENSOR_CACHE_TTL_SECONDS = 1.0
 LHM_SENSOR_FAILURE_CACHE_TTL_SECONDS = 2.0
+LHM_STALE_ALERT_SECONDS = 3.0
 LHM_LAST_GOOD_MAX_AGE_SECONDS = 20.0
 PHYSICAL_DISK_TOPOLOGY_TTL_SECONDS = 60.0
 PHYSICAL_DISK_TOPOLOGY_FAILURE_TTL_SECONDS = 10.0
@@ -448,6 +449,16 @@ def _assemble_snapshot(
     snapshot["sequence"] = next_sequence()
     snapshot["time"] = now_dt.astimezone(timezone).isoformat(timespec="seconds")
     snapshot["health"]["generated_at"] = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+    lhm_sampled_at = lhm_sensors.get("sampled_at_monotonic")
+    lhm_within_alert_grace = False
+    if lhm_sampled_at is not None:
+        lhm_age = time.monotonic() - lhm_sampled_at
+        lhm_within_alert_grace = lhm_age < LHM_STALE_ALERT_SECONDS
+        if lhm_age > LHM_LAST_GOOD_MAX_AGE_SECONDS:
+            lhm_sensors = {"status": "unavailable"}
+            errors.append({"component": "lhm", "error": "硬件传感器长期未更新"})
+        elif not lhm_within_alert_grace:
+            lhm_sensors = dict(lhm_sensors, status="stale")
     _merge_gpu_vram_into_memory(snapshot)
     _merge_lhm_sensors(snapshot, lhm_sensors)
     snapshot["health"]["refresh_interval_seconds"] = refresh_interval
@@ -480,6 +491,8 @@ def _assemble_snapshot(
     stale_hardware = [
         item["label"] for item in snapshot["trust"]["items"]
         if item["component"] in {"cpu", "gpu"} and item["status"] == "stale"
+        # Allow brief LHM reuse without hiding separate CPU/GPU probe failures.
+        and (not lhm_within_alert_grace or _has_stale_reading(values.get(item["component"])))
     ]
     if stale_hardware and not errors:
         snapshot["alert"]["level"] = "warn"
@@ -555,7 +568,7 @@ def _trust_cpu(cpu: Any) -> dict[str, Any]:
             missing.append(key)
             score -= 5
     source = _empty_to_none(data.get("source")) or "fallback"
-    stale = _is_stale_source(source) or data.get("status") == "stale"
+    stale = _has_stale_reading(data)
     fallback = _is_fallback_source(source)
     if fallback:
         score = min(score, 75)
@@ -580,7 +593,7 @@ def _trust_gpu(gpu: Any) -> dict[str, Any]:
             missing.append(key)
             score -= 4
     source = _empty_to_none(data.get("source")) or "fallback"
-    stale = _is_stale_source(source) or data.get("status") == "stale"
+    stale = _has_stale_reading(data)
     fallback = _is_fallback_source(source)
     if fallback:
         score = min(score, 75)
@@ -799,6 +812,12 @@ def _is_stale_source(source: Any) -> bool:
     return any(
         token == "stale" or token.endswith("_stale")
         for token in text.split("+")
+    )
+
+
+def _has_stale_reading(data: Any) -> bool:
+    return isinstance(data, dict) and (
+        data.get("status") == "stale" or _is_stale_source(data.get("source"))
     )
 
 
@@ -1121,6 +1140,7 @@ def read_lhm_sensor_snapshot() -> dict[str, Any]:
             live = dict(_lhm_cache_value)
             live["source"] = "lhm"
             live["status"] = "live"
+            live["sampled_at_monotonic"] = _lhm_last_success_at
             return live
 
         if now >= _lhm_cache_expires_at:
@@ -1132,8 +1152,9 @@ def read_lhm_sensor_snapshot() -> dict[str, Any]:
                 stale = dict(_lhm_cache_value)
                 stale["source"] = "lhm_stale"
                 stale["status"] = "stale"
+                stale["sampled_at_monotonic"] = _lhm_last_success_at
                 return stale
-            return {"source": "lhm", "status": "unavailable"}
+            return {"source": "lhm", "status": "unavailable", "sampled_at_monotonic": _lhm_last_success_at}
 
         status = "unavailable" if _lhm_last_refresh_failed else "connecting"
         return {"source": "lhm", "status": status}
