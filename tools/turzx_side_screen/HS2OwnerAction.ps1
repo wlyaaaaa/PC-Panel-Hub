@@ -87,7 +87,7 @@ function Sync-HS2OwnerAction([string]$Path, [string]$Root, [switch]$SkipGitSync)
         Mode='Add'; Id=$id; Source=$source; IssueKey="pc-panel-hub:hs2-$episode"
         RepoRoot=$Root; SkipGitSync=$SkipGitSync; WebsiteProject='wlyaaaaa/PC-Panel-Hub'; Project='pc-panel-hub'
         Who='user'; AskKind='action'; OwnerKind='do'; Mobile='in_person'; RequiresInPerson=$true; Minutes=5
-        Sentence='水冷屏没启动，请把电脑完全断电后重开'; PublicTitle='水冷屏需要检查'
+        Sentence='水冷屏没启动，请把电脑完全断电后重开'
         NowReason=if ($receipt.state -ceq 'code10') { 'Windows 检测到水冷屏无法启动。' } else { '水冷屏停在引导模式，Windows 还无法使用它。' }
         WhyYou='完全断电和检查机箱里的接线需要你在电脑旁操作。'
         Steps=@('完全关机，关掉电源开关或拔掉电源线，等约 30 秒后再通电开机。',
