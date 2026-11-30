@@ -2219,6 +2219,19 @@ class MetricsAgentTests(unittest.TestCase):
         self.assertEqual(16601, gpu["mem_clock_mhz"])
         self.assertEqual("nvidia-smi", gpu["source"])
 
+    def test_gpu_background_read_allows_one_refresh_tick(self):
+        clock = [100.0]
+        publisher = metrics_agent.GpuSnapshotPublisher(lambda: {"source": "nvml", "status": "ok"}, lambda: clock[0])
+        publisher._refresh()
+        with patch.object(metrics_agent.threading.Thread, "start"):
+            clock[0] += metrics_agent.GPU_CACHE_TTL_SECONDS + 0.1
+            self.assertEqual("ok", publisher.read()["status"])
+            clock[0] += metrics_agent.SNAPSHOT_INTERVAL_SECONDS
+            self.assertEqual("stale", publisher.read()["status"])
+        failed_sample = metrics_agent.GpuSnapshotPublisher(lambda: {"source": "nvml+stale", "status": "stale"})
+        failed_sample._refresh()
+        self.assertEqual("stale", failed_sample.read()["status"])
+
     def test_gpu_snapshot_uses_nvml_when_available(self):
         class FakeNvml:
             NVML_TEMPERATURE_GPU = 0

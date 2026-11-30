@@ -26,6 +26,13 @@ namespace TURZX.SideScreen
         private const long DefaultMaxMetricsPayloadBytes = 4L * 1024L * 1024L;
         private static int previewWorkerActive;
         private static readonly HttpClient MetricsHttpClient = CreateMetricsHttpClient();
+        private static readonly string StartedUtc = GetStartedUtc();
+
+        private static string GetStartedUtc()
+        {
+            using (Process process = Process.GetCurrentProcess())
+                return process.StartTime.ToUniversalTime().ToString("o");
+        }
 
         public static int Main(string[] args)
         {
@@ -870,6 +877,7 @@ namespace TURZX.SideScreen
                 StringBuilder json = new StringBuilder();
                 json.AppendLine("{");
                 AppendJsonProperty(json, "utc", utc.ToString("o"), true);
+                AppendJsonProperty(json, "started_utc", StartedUtc, true);
                 AppendJsonProperty(json, "port", options.Port, true);
                 AppendJsonProperty(json, "status", frameStatus, true);
                 AppendJsonProperty(json, "snapshot_status", snapshotStatus, true);
