@@ -15,8 +15,11 @@ class ProjectionTests(unittest.TestCase):
             self.assertEqual((first["fps_status"], first["weather_status"]), ("在更新", "已过期"))
             self.assertEqual(project_live({"weather": {"status": "live"}}, output)["metrics"]["weather_status"], "在更新")
             self.assertEqual((first["sent"], first["moves"], first["last_move"]), (None, 1, actions[0]["ObservedAtUtc"]))
-            write_json(output / "stream/stream-heartbeat-a.json", {"utc": "2026-11-16T02:00:01Z", "sent": 31, "send_attempted": True, "frame_transport": "diff_204", "fetch_ms": 7})
-            self.assertEqual((project_live({}, output)["metrics"]["sent"], project_live({}, output)["frame_timing"]["fetch_ms"]), (31, 7))
+            started = "2026-11-16T01:50:00Z"
+            self.assertIsNone(project_live({}, output)["stream_started_at"])
+            write_json(output / "stream/stream-heartbeat-a.json", {"utc": "2026-11-16T02:00:01Z", "started_utc": started, "sent": 31, "send_attempted": True, "frame_transport": "diff_204", "fetch_ms": 7})
+            live = project_live({}, output)
+            self.assertEqual((live["metrics"]["sent"], live["frame_timing"]["fetch_ms"], live["stream_started_at"]), (31, 7, started))
             (output / "stream/stream-last.png").touch()
             artifact = project_live({}, output)["artifacts"][0]
             self.assertEqual((artifact["public"], artifact["open"]), ("owner", {"source": "panel.preview"}))

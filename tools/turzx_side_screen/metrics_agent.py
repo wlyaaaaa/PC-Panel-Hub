@@ -1762,7 +1762,9 @@ class GpuSnapshotPublisher:
                 return value
             value = dict(self._value)
             value["sample_age_seconds"] = round(max(age, 0.0), 3)
-            if age > GPU_CACHE_TTL_SECONDS:
+            # The previous sample is still valid while the next scheduled read
+            # gets one collector tick to complete. Explicit probe errors stay stale.
+            if age > GPU_CACHE_TTL_SECONDS + SNAPSHOT_INTERVAL_SECONDS:
                 value["source"] = str(value.get("source") or "gpu").removesuffix("+stale") + "+stale"
                 value["status"] = "stale"
             return value

@@ -1,4 +1,5 @@
 """Small projections from the existing samplers; no hardware or extra collector."""
+import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -52,7 +53,8 @@ def project_live(snapshot, output):
     preview_at = datetime.fromtimestamp(preview.stat().st_mtime, timezone.utc).isoformat() if preview.is_file() else None
     metrics["preview"] = {"text": "有一张预览" if preview_at else "没有预览文件", "count": int(preview_at is not None), "generated_at": preview_at}
     return {"v": 1, "at": snapshot.get("health", {}).get("generated_at"),
-            "stream_at": heartbeat.get("utc"), "guard_at": guard.get("ObservedAtUtc"), "preview_at": preview_at,
+            "stream_at": heartbeat.get("utc"), "stream_started_at": heartbeat.get("started_utc") if sending else None,
+            "guard_at": guard.get("ObservedAtUtc"), "preview_at": preview_at,
             "scope": "",
             "frame_timing": {key: heartbeat.get(key) for key in ("fetch_ms", "render_ms", "send_ms", "elapsed_ms", "sleep_ms", "period_ms")},
             "metrics": metrics, "artifacts": [{"at": preview_at, "kind": "image", "title": "机箱屏此刻的画面", "status": "completed", "public": "owner", "open": {"source": "panel.preview"}}] if preview_at else []}
@@ -66,7 +68,7 @@ def publish_live(snapshot, output=None):
         pass  # Optional publication must not interrupt the screen's existing sampling.
 
 
-def publish_static(root):
+def publish_static(root, output=None):
     files = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).decode("utf-8").split("\0")
     docs, code, digest = [], [], hashlib.sha256()
     words = lambda text: len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\U00030000-\U000323af]|[A-Za-z0-9_]+", text))
@@ -78,7 +80,7 @@ def publish_static(root):
         text = path.read_text(encoding="utf-8-sig")
         digest.update(name.encode("utf-8") + b"\0" + text.encode("utf-8"))
         group.append(text)
-    path = root / "docs/live.snapshot.json"
+    path = output or root / "docs/live.snapshot.json"
     previous = read_json(path)
     docs_chars = sum(len("".join(t.split())) for t in docs)
     if previous.get("fingerprint") == digest.hexdigest() and previous.get("size", {}).get("docs_chars") == docs_chars:
@@ -93,4 +95,6 @@ def publish_static(root):
 
 
 if __name__ == "__main__":
-    publish_static(Path(__file__).resolve().parents[2])
+    parser = argparse.ArgumentParser(description="Recount tracked PC Panel Hub text and code.")
+    parser.add_argument("--output", type=Path)
+    publish_static(Path(__file__).resolve().parents[2], parser.parse_args().output)
