@@ -311,6 +311,39 @@ class MetricsAgentTests(unittest.TestCase):
                 self.assertEqual(50.0, snapshot["gpu"]["temperature_celsius"])
                 self.assertEqual(metrics_agent.build_trust_snapshot(snapshot), snapshot["trust"])
 
+    def test_lhm_warning_uses_age_of_last_success_without_hiding_other_failures(self):
+        metrics_agent._lhm_cache_value = {
+            "cpu_temperature_celsius": 58.0,
+            "gpu_core_voltage": 0.95,
+        }
+        metrics_agent._lhm_last_success_at = 100.0
+        values = {
+            "cpu": {"source": "pdh_processor_utility", "usage_percent": 20.0},
+            "gpu": {"source": "nvml", "usage_percent": 15.0},
+            "fps": {"status": "idle"},
+        }
+        cases = (
+            (1.25, False, "系统正常", "stale", 58.0),
+            (2.25, False, "系统正常", "stale", 58.0),
+            (2.25, True, "GPU部分指标为上次数据", "stale", 58.0),
+            (3.00, False, "CPU/GPU部分指标为上次数据", "stale", 58.0),
+            (21.0, False, "采集异常 1 项", "warn", None),
+        )
+        for age, gpu_failed, message, cpu_trust, cpu_temp in cases:
+            with (
+                self.subTest(age=age, gpu_failed=gpu_failed),
+                patch.object(metrics_agent.time, "monotonic", return_value=100.0 + age),
+                patch.object(metrics_agent, "_start_lhm_sensor_refresh_locked"),
+            ):
+                values["gpu"]["status"] = "stale" if gpu_failed else "ok"
+                snapshot = metrics_agent._assemble_snapshot(
+                    values, [], metrics_agent.read_lhm_sensor_snapshot(),
+                    (metrics_agent.DEFAULT_DISPLAY_TZINFO, 1.0), None,
+                )
+                self.assertEqual(message, snapshot["alert"]["message"])
+                self.assertEqual(cpu_trust, snapshot["trust"]["items"][0]["status"])
+                self.assertEqual(cpu_temp, snapshot["cpu"].get("temperature_celsius"))
+
     def test_data_trust_log_writes_jsonl_summary(self):
         trust = {
             "score": 82,

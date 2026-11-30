@@ -119,6 +119,11 @@ their timestamps are null.
   Cancellation is requested out of band while the stream continues to render.
 - Top process ranking refresh: `3s`.
 - Weather refresh: cached and much slower.
+- LibreHardwareMonitor refresh is scheduled with the existing one-second cache.
+  When a refresh is late, keep recording reuse in data trust, but show the CPU/GPU
+  old-value warning only after three seconds without a successful sensor read.
+  An independent CPU/GPU probe warning still shows. At the existing 20-second
+  limit the sensor data is dropped and a sustained outage shows a collection warning.
 - Data trust log write: throttled to avoid high-frequency disk writes.
 
 ## Public Repository Boundary
