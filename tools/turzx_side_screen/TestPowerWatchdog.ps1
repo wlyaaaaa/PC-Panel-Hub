@@ -2616,7 +2616,7 @@ if ($watchdogText -match [regex]::Escape('-EnableSecondaryScreen:$false')) {
         if ($EnableSecondaryScreen) { $calls.Add('promote') }
         [pscustomobject]@{Verified=$true;InitialControllerType=17104896;ControllerType=17104896+[int]$EnableSecondaryScreen.IsPresent}
     }
-    function Set-HS2VerifiedSecondaryState($Result,$Reason) { $script:hs2DisplayStateActive=$true; $script:hs2OverlayRebindRequired=$false }
+    function Set-HS2VerifiedSecondaryState($Result,$Reason) { $script:hs2DisplayStateActive=$true; $script:hs2NativeDisplayStateActive=$false; $script:hs2OverlayRebindRequired=$false }
     function Get-HS2OverlayProcess { [pscustomobject]@{Id=91;SessionId=1;StartTime=[DateTime]::Now} }
     function Test-HS2OverlayRefreshed($Path,$After,$Now) { $true }
     function Publish-HS2OwnerActionState($Path,$State,$Snapshot,$Process) { $calls.Add($State) }
@@ -2630,14 +2630,14 @@ if ($watchdogText -match [regex]::Escape('-EnableSecondaryScreen:$false')) {
     $script:hs2FixtureMode='native'; $script:hs2NativeLastAttemptUtc=[DateTime]::MinValue
     Invoke-HS2ActiveMaintenance
     $script:hs2NativeStableSinceUtc=[DateTime]::UtcNow.AddSeconds(-31); Invoke-HS2ActiveMaintenance; Invoke-HS2OverlayHealthCheck
-    if (($calls -join ',') -cne 'native,promote,recovered' -or $script:hs2Code10Recovery -ne 'finished') { throw 'Recovery must promote after native and verify the overlay without opening a card.' }
+    if (($calls -join ',') -cne 'native,native-recovered,promote,recovered' -or $script:hs2Code10Recovery -ne 'finished') { throw 'Native recovery and fresh overlay must be distinct facts after the bounded request.' }
     $script:hs2DisplayStateActive=$false; $script:hs2NativeDisplayStateActive=$false; $script:hs2NativeLastAttemptUtc=[DateTime]::MinValue
     $script:hs2FixtureMode='code10'; Invoke-HS2ActiveMaintenance
-    if (($calls -join ',') -cne 'native,promote,recovered,code10') { throw 'A second Code10 in one epoch must only open the reminder.' }
+    if (($calls -join ',') -cne 'native,native-recovered,promote,recovered,code10') { throw 'A second Code10 in one epoch must only report the fault.' }
     $calls.Clear(); Set-ActiveDisplayState -Reason 'resume'; $script:hs2Code10DeadlineUtc=[DateTime]::UtcNow.AddSeconds(-1)
     $script:hs2FixtureMode='missing'; $script:hs2NativeLastAttemptUtc=[DateTime]::MinValue; Invoke-HS2ActiveMaintenance
-    if (($calls -join ',') -cne 'native,code10') { throw 'A new epoch permits one request and expiry must open the reminder even if the endpoint disappeared.' }
-    Write-Host 'HS2 Code10 mock passed: one timeout-tolerant request, native promotion with no card, recurrence and expiry open a card.'
+    if (($calls -join ',') -cne 'native,code10') { throw 'A new epoch permits one request and expiry must report the fault even if the endpoint disappeared.' }
+    Write-Host 'HS2 Code10 mock passed: one timeout-tolerant request, distinct native and overlay recovery, fault evidence on recurrence and expiry.'
 }
 
 $maintenanceText = Get-WatchdogFunctionText -Name "Invoke-HS2ActiveMaintenance"

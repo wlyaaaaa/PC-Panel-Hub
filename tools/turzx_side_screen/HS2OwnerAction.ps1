@@ -16,7 +16,7 @@ function Test-HS2OverlayRefreshed([string]$Path, [DateTimeOffset]$After, [DateTi
 }
 
 function Publish-HS2OwnerActionState(
-    [string]$Path, [ValidateSet('code10','boot-rom','recovered')][string]$State,
+    [string]$Path, [ValidateSet('code10','boot-rom','native-recovered','recovered')][string]$State,
     [string]$OverlaySnapshot, $OverlayProcess
 ) {
     try {
@@ -27,6 +27,7 @@ function Publish-HS2OwnerActionState(
         }
         $now = [DateTimeOffset]::UtcNow
         $previous = $script:hs2OwnerActionState
+        if ($State -ceq 'native-recovered' -and $previous.state -cnotin @('code10','boot-rom','native-recovered')) { return }
         if ($State -ceq 'recovered' -and $previous.state -cne 'recovered') {
             if (-not $previous.state) { return }
             $faultAt = [DateTimeOffset]$previous.at
@@ -35,7 +36,8 @@ function Publish-HS2OwnerActionState(
             if (-not (Test-HS2OverlayRefreshed $OverlaySnapshot $after $now)) { return }
         }
         if ($previous.state -cne $State) {
-            $episode = if ($previous.state -cin @('code10','boot-rom')) {
+            $episode = if ($previous.state -cin @('code10','boot-rom') -or
+                ($previous.state -ceq 'native-recovered' -and $State -ceq 'recovered')) {
                 ([DateTimeOffset]$previous.episode).ToUniversalTime().ToString('o')
             } else { $now.ToString('o') }
             $next = [pscustomobject]@{state=$State; at=$now.ToString('o'); episode=$episode}
@@ -66,37 +68,31 @@ function Publish-HS2OwnerActionState(
 
 function Sync-HS2OwnerAction([string]$Path, [string]$Root, [switch]$SkipGitSync) {
     $receipt = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable -DateKind String
-    $source = 'pc-panel-hub-hs2-power-cycle'
-    $episode = ([DateTimeOffset]$receipt.episode).UtcDateTime.ToString('yyyyMMddHHmmssfffffff')
-    $id = "$source-$episode"
-    $registry = Get-Content -LiteralPath (Join-Path $Root 'registries/pending_acceptance.json') -Raw | ConvertFrom-Json -AsHashtable
-    $active = $registry.items | Where-Object { $_.source -ceq $source -and $_.status -cin @('pending','on_hold','failed') } | Select-Object -First 1
-    $writer = Join-Path $Root 'tools/Set-OwnerItem.ps1'
-    if ($receipt.state -ceq 'recovered') {
-        if ($active) {
-            $note = '已确认水冷屏重新进入 Windows 显示模式，浮层已刷新。'
-            $closed = @{at=$receipt.at; kind='ai_closed'; text=$note} | ConvertTo-Json -Compress
-            & $writer -Mode Close -Id $active.id -Result passed -Note $note -ClosedJson $closed -RepoRoot $Root -SkipGitSync:$SkipGitSync
-        }
-        return
+    $result = switch -CaseSensitive ($receipt.state) {
+        'code10' { 'bounded-recovery-not-verified' }
+        'boot-rom' { 'read-only-wait' }
+        'native-recovered' { 'native-controller-verified' }
+        'recovered' { 'windows-display-and-overlay-verified' }
     }
-    if ($receipt.state -cnotin @('code10','boot-rom') -or $active -or ($registry.items | Where-Object id -CEQ $id)) { return }
+    if (-not $result) { return }
+    $key = 'source:pc-panel-hub:hs2'
+    $candidate = @{
+        candidate_id=$key; issue_key=$key; project='pc-panel-hub'; visibility='owner'; owner_condition=$true
+        reason=if ($receipt.state -cin @('native-recovered','recovered')) { 'recovered' } else { 'needs_owner' }
+        evidence_ref=$Path; observed_at=$receipt.at
+        facts=@{title='水冷屏状态'; state=$receipt.state; result=$result; episode=$receipt.episode}
+    }
+    & (Join-Path $Root 'tools/Submit-OwnerReviewCandidate.ps1') -CandidateJson ($candidate | ConvertTo-Json -Compress) -RepoRoot $Root
 
-    $criteria = 'Windows 重新识别水冷屏，屏上的浮层恢复刷新。'
-    $fields = @{
-        Mode='Add'; Id=$id; Source=$source; IssueKey="pc-panel-hub:hs2-$episode"
-        RepoRoot=$Root; SkipGitSync=$SkipGitSync; WebsiteProject='wlyaaaaa/PC-Panel-Hub'; Project='pc-panel-hub'
-        Who='user'; AskKind='action'; OwnerKind='do'; Mobile='in_person'; RequiresInPerson=$true; Minutes=5
-        Sentence='水冷屏没启动，请把电脑完全断电后重开'
-        NowReason=if ($receipt.state -ceq 'code10') { 'Windows 检测到水冷屏无法启动。' } else { '水冷屏停在引导模式，Windows 还无法使用它。' }
-        WhyYou='完全断电和检查机箱里的接线需要你在电脑旁操作。'
-        Steps=@('完全关机，关掉电源开关或拔掉电源线，等约 30 秒后再通电开机。',
-                '如果水冷屏还是没启动，再关机断电，打开机箱检查主板上接水冷屏的 9 针 2.0 接口、线缆两端和水冷屏扁平的辅助电源插头是否插牢。')
-        Consequence='水冷屏上的时钟和通知暂时看不到。'; DoneWhen=$criteria; PassCriteria=$criteria
-        AiHint='看门狗确认 Windows 上的水冷屏和浮层都恢复后自动关闭。机箱内检查的是 USB 2.0 排针、线缆两端和 SATA 辅助供电。'
-        Topic=$source; OccurrenceAt=$receipt.episode
+    # Legacy reminders were keyed per episode and required the Windows overlay.
+    if ($receipt.state -cne 'recovered') { return }
+    $registry = Get-Content -LiteralPath (Join-Path $Root 'registries/pending_acceptance.json') -Raw | ConvertFrom-Json -AsHashtable
+    $active = $registry.items | Where-Object { $_.source -ceq 'pc-panel-hub-hs2-power-cycle' -and $_.status -cin @('pending','on_hold','failed') } | Select-Object -First 1
+    if ($active) {
+        $note = '已确认水冷屏重新进入 Windows 显示模式，浮层已刷新。'
+        $closed = @{at=$receipt.at; kind='ai_closed'; text=$note} | ConvertTo-Json -Compress
+        & (Join-Path $Root 'tools/Set-OwnerItem.ps1') -Mode Close -Id $active.id -Result passed -Note $note -ClosedJson $closed -RepoRoot $Root -SkipGitSync:$SkipGitSync
     }
-    & $writer @fields
 }
 
 if ($SyncStatePath) {
