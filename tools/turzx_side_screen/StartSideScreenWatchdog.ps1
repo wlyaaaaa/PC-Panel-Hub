@@ -206,7 +206,7 @@ function Write-HS2Code10FailClosedWarning {
     }
     if ($signature -cne $script:hs2Code10LastSignature) {
         Write-WatchdogLog (
-            "HS2 LIAN LI Code10 fail-closed devices={0}; no automatic PnP, hub restart, device removal, or scan will run. Action: avoid Device Manager retry loops; power down before inspecting the HS2 USB header, cable, and auxiliary power path." -f `
+            "HS2 LIAN LI Code10 fail-closed devices={0}; no automatic PnP, hub restart, device removal, or scan will run." -f `
                 $deviceIds.Count)
         $script:hs2Code10LastSignature = $signature
     }
@@ -1279,7 +1279,7 @@ function Invoke-HS2ActiveMaintenance {
     if ($script:hs2Code10Recovery -cin @('waiting','sent','cleared') -and
         [DateTime]::UtcNow -ge $script:hs2Code10DeadlineUtc) {
         $script:hs2Code10Recovery = 'failed'
-        Write-WatchdogLog 'HS2 Code10 mode recovery expired; asking for a cold power cycle'
+        Write-WatchdogLog 'HS2 Code10 mode recovery window expired'
     }
     if ($script:hs2DisplayStateActive) {
         Invoke-HS2SecondaryActiveMaintenance
@@ -1288,7 +1288,8 @@ function Invoke-HS2ActiveMaintenance {
         Invoke-HS2InitialActiveMaintenance -Reason $Reason
     }
     else { Invoke-HS2SecondaryPromotion -Reason $Reason }
-    if ($script:hs2Code10Recovery -ceq 'failed') { Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'code10' }
+    if ($script:hs2NativeDisplayStateActive) { Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'native-recovered' }
+    elseif ($script:hs2Code10Recovery -ceq 'failed') { Publish-HS2OwnerActionState $hs2OwnerActionStatePath 'code10' }
 }
 
 function Set-ActiveDisplayState {

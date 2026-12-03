@@ -95,7 +95,7 @@ explicit 3-second compatibility fallback and is never selected automatically.
 
 | Windows state | LIAN LI HS2 curved OLED | TURZX case panel |
 | --- | --- | --- |
-| Active | 健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，未恢复再提醒断电。 | stream running at the configured brightness (`170` by default) |
+| Active | 健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，复发或未恢复时留给 AI 判断。 | stream running at the configured brightness (`170` by default) |
 | Suspend | offline clock and screen output off in the current controller mode | the owned stream releases COM and command `123` sets brightness to `0` |
 | Shutdown/restart, including Windows Update restart | System shutdown script turns off the offline clock and screen output if the controller is healthy | System shutdown script sets brightness to `0` |
 | Boot, before logon | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |
@@ -108,7 +108,11 @@ promotion; an existing verified secondary controller remains secondary.
 The bound display interface's Code 10 is the exception. With the dedicated USB peers
 healthy and exactly one Windows-secondary controller reported by L-Connect, the watchdog
 requests native mode once and waits up to three minutes for the Windows display and
-overlay to recover. A failed or repeated Code 10 leaves the existing cold-power-cycle reminder.
+overlay to recover. A failed or repeated Code 10 or a confirmed Boot ROM identity
+submits factual evidence for AI review through the local owner-action receipt. It does
+not create a cold-power-cycle reminder. A verified native controller or a verified
+Windows display with a fresh overlay reports recovery for the same issue; a legacy
+reminder still requires the Windows display and overlay to recover.
 The TURZX brightness is restored before streaming starts.
 
 The HS2 policy never changes the physical primary display or the Sunshine MTT1337
