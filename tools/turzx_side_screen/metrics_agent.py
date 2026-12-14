@@ -472,7 +472,7 @@ def _assemble_snapshot(
     if "fps" not in values:
         failure = next((error["error"] for error in errors if error["component"] == "fps"), None)
         fps.update(status="error" if failure else "connecting", detail=failure)
-    elif fps_status in {"stale", "error"}:
+    elif fps_status in {"stale", "error", "waiting_frames"}:
         errors.append(
             {
                 "component": "fps",
@@ -481,10 +481,13 @@ def _assemble_snapshot(
         )
     snapshot["health"]["errors"] = errors
     snapshot["health"]["status"] = "ok" if not errors else "degraded"
-    snapshot["health"]["detail"] = "模块正常运转中" if not errors else f"采集异常 {len(errors)} 项"
+    warning = f"采集异常 {len(errors)} 项"
+    if fps_status == "waiting_frames":
+        warning = "未收到前台帧" if len(errors) == 1 else f"采集异常 {len(errors) - 1} 项，另缺前台帧"
+    snapshot["health"]["detail"] = "模块正常运转中" if not errors else warning
     snapshot["alert"] = {
         "level": "ok" if not errors else "warn",
-        "message": "系统正常" if not errors else f"采集异常 {len(errors)} 项",
+        "message": "系统正常" if not errors else warning,
         "items": [str(item.get("component")) for item in errors],
     }
     snapshot["trust"] = build_trust_snapshot(snapshot)
@@ -621,7 +624,11 @@ def _trust_fps(fps: Any) -> dict[str, Any]:
         if _parse_float(data.get("frame_time_ms")) is None:
             missing.append("frame_time")
             score = min(score, 80)
-        detail = "游戏帧捕获正常"
+        detail = "已收到帧数据"
+    elif status == "waiting_frames":
+        score = 45
+        missing.append("current")
+        detail = data["detail"]
     elif status == "idle":
         score = 100
         detail = str(data.get("detail") or "TimeAudit 正常，当前没有游戏帧")
@@ -640,7 +647,7 @@ def _trust_fps(fps: Any) -> dict[str, Any]:
         detail = str(data.get("detail") or "帧采集异常")
 
     item = _trust_item("fps", "FPS", score, source, missing, fallback, detail)
-    if status in {"connecting", "stale", "error", "disabled"}:
+    if status in {"connecting", "stale", "error", "disabled", "waiting_frames"}:
         item["status"] = status
     return item
 
@@ -2421,13 +2428,13 @@ def read_fps_snapshot() -> dict[str, Any]:
         base["detail"] = "TimeAudit 帧采集正常"
     elif capture_status == "gated_idle":
         base["status"] = "idle"
-        base["detail"] = "当前未检测到活跃游戏渲染"
+        base["detail"] = "当前未检测到活跃渲染"
     elif capture_status == "starting":
         base["status"] = "connecting"
-        base["detail"] = "TimeAudit 帧源正在启动并匹配游戏帧"
+        base["detail"] = "TimeAudit 帧源正在启动并匹配前台帧"
     elif capture_status == "waiting_frames":
-        base["status"] = "error"
-        base["detail"] = "已检测到游戏渲染，但 TimeAudit 尚未收到匹配帧"
+        base["status"] = "waiting_frames"
+        base["detail"] = "TimeAudit 正在等与前台程序匹配的新帧"
     elif capture_status == "source_unavailable":
         base["status"] = "error"
         base["detail"] = "TimeAudit 的 GPU 渲染检测源不可用"

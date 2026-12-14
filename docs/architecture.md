@@ -27,6 +27,10 @@ PC Panel Hub is intentionally split into small local processes:
      when available. If that counter is unavailable, it falls back to Win32
      `GetSystemTimes` busy time and then `psutil`.
    - Adds `trust` scoring to every snapshot.
+   - FPS `waiting_frames` means no fresh matching foreground frame. Keep the
+     missing reading visible in the panel, trust log and live summary. GPU
+     activity alone does not identify a game or prove the collector failed.
+     Read errors, unavailable GPU telemetry and stale samples remain distinct.
    - Publishes the live projection and writes data trust diagnostics to
      `out\data-trust.jsonl` on a separate worker that picks up the latest generation.
 

@@ -1937,7 +1937,7 @@ class MetricsAgentTests(unittest.TestCase):
         self.assertEqual("error", fps["status"])
         self.assertIn("健康状态", fps["detail"])
 
-    def test_fps_snapshot_rendering_without_frames_is_error(self):
+    def test_fps_snapshot_rendering_without_frames_is_waiting(self):
         timestamp = metrics_agent.dt.datetime.now(metrics_agent.dt.timezone.utc)
         with patch.object(
             metrics_agent,
@@ -1954,8 +1954,8 @@ class MetricsAgentTests(unittest.TestCase):
         ):
             fps = metrics_agent.read_fps_snapshot()
 
-        self.assertEqual("error", fps["status"])
-        self.assertIn("游戏渲染", fps["detail"])
+        self.assertEqual("waiting_frames", fps["status"])
+        self.assertIsNone(fps["current"])
 
     def test_fps_snapshot_capture_starting_is_connecting(self):
         timestamp = metrics_agent.dt.datetime.now(metrics_agent.dt.timezone.utc)

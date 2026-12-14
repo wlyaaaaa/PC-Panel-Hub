@@ -247,6 +247,9 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class FpsSnapshot
     {
+        [DataMember(Name = "capture_status")]
+        public string CaptureStatus { get; set; }
+
         [DataMember(Name = "current")]
         public double? Current { get; set; }
 
