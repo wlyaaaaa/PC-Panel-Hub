@@ -211,7 +211,7 @@ namespace TURZX.SideScreen
             string current = FormatWholeOptional(fps == null ? null : fps.Current);
             DrawText(g, current, fonts.Mono64Bold, Dark, x + 24, y + 32);
             DrawText(g, "FPS", fonts.Sans16Bold, Dark, x + 24 + MeasureWidth(g, current, fonts.Mono64Bold) + 10, y + 68);
-            DrawRightText(g, "TimeAudit · 活跃", fonts.Sans10Bold, NetGreen, x + 258, y + 18, 150, 14);
+            DrawRightText(g, fps.FrameOrigin ?? "归属未知", fonts.Sans10Bold, NetGreen, x + 258, y + 18, 150, 14);
 
             DrawMiniPanel(g, fonts, x + 184, y + 44, 68, 54, "平均", FormatWholeOptional(fps == null ? null : fps.Average), Dark);
             DrawMiniPanel(g, fonts, x + 258, y + 44, 64, 54, "1%低", FormatWholeOptional(fps == null ? null : fps.Low1Percent), GpuPink);

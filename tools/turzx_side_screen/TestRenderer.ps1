@@ -282,6 +282,7 @@ internal static class RenderPreview
         snapshot.Fps = new FpsSnapshot
         {
             Current = 144,
+            FrameOrigin = "后台壁纸",
             Average = 141,
             Low1Percent = 118,
             FrameTimeMs = 6.9,

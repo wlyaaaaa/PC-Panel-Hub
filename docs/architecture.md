@@ -31,6 +31,10 @@ PC Panel Hub is intentionally split into small local processes:
      missing reading visible in the panel, trust log and live summary. GPU
      activity alone does not identify a game or prove the collector failed.
      Read errors, unavailable GPU telemetry and stale samples remain distinct.
+     The FPS worker reuses one read connection, discards it on errors and
+     reconnects on the next refresh. The card labels the same hardware row's
+     frame_source.foreground_match and exe, including background wallpaper.
+     Missing attribution stays unknown. No foreground-window guess or filtering.
    - Publishes the live projection and writes data trust diagnostics to
      `out\data-trust.jsonl` on a separate worker that picks up the latest generation.
 

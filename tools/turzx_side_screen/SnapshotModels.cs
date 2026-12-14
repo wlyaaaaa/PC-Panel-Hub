@@ -250,6 +250,9 @@ namespace TURZX.SideScreen
         [DataMember(Name = "capture_status")]
         public string CaptureStatus { get; set; }
 
+        [DataMember(Name = "frame_origin")]
+        public string FrameOrigin { get; set; }
+
         [DataMember(Name = "current")]
         public double? Current { get; set; }
 
