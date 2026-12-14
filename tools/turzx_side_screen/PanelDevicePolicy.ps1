@@ -22,7 +22,12 @@ function Get-TurzxConfiguredPort {
 }
 
 function Get-TurzxVerifiedSerialEndpoint {
-    param([Parameter(Mandatory = $true)][string]$Port)
+    param([string]$Port)
+    if (-not $Port) {
+        . (Join-Path $PSScriptRoot 'HS2ActiveRecoveryPolicy.ps1')
+        . (Join-Path $PSScriptRoot 'PanelMachinePowerPolicy.ps1')
+        $Port = (Get-TurzxNativeSerialEndpoint).Port
+    }
     if ($Port -notmatch '^COM[1-9][0-9]*$') { throw 'Invalid TURZX COM port.' }
     $serial = @(Get-CimInstance Win32_SerialPort -ErrorAction Stop |
         Where-Object { [string]$_.DeviceID -ieq $Port })

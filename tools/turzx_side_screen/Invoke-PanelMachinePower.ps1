@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Boot', 'Shutdown')][string]$Phase,
     [Parameter(Mandatory)][ValidatePattern('^COM[1-9][0-9]*$')][string]$Port,
     [string]$BindingPath,
+    [switch]$PinPort,
     [switch]$DryRun
 )
 
@@ -28,7 +29,8 @@ try {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         try {
-            Get-TurzxNativeSerialEndpoint -Port $Port | Out-Null
+            # Older installs always supplied the configured port, even in automatic mode.
+            $endpoint = Get-TurzxNativeSerialEndpoint -Port $(if ($PinPort) { $Port })
             if ($Phase -eq 'Shutdown' -and -not $DryRun) { Assert-TurzxStreamStopped }
             break
         }
@@ -48,7 +50,7 @@ try {
         }
         Assert-TurzxStreamStopped
     }
-    $options = @('--port', $Port, '--brightness', '0', '--rjcp-dll', (Join-Path $PSScriptRoot 'RJCP.SerialPortStream.dll'))
+    $options = @('--port', $endpoint.Port, '--brightness', '0', '--rjcp-dll', (Join-Path $PSScriptRoot 'RJCP.SerialPortStream.dll'))
     if ($Phase -eq 'Shutdown') { $options += '--blank' }
     if ($DryRun) { $options += '--dry-run' }
     $receipt = & (Join-Path $PSScriptRoot 'TURZX.SideScreen.Power.exe') @options

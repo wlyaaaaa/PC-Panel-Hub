@@ -3,11 +3,15 @@
 ## Local configuration
 
 Copy `tools/turzx_side_screen/config.example.json` to the ignored
-`config.json` in the same directory. Set the actual serial port, physical
-public-egress interface and weather coordinates there. Without weather
-coordinates, the weather adapter reports unavailable rather than assuming a
-location. An explicit `-Port` overrides `serial.port`; `COM7` is only the
-compatibility default. The public checkout also needs the local vendor
+`config.json` in the same directory. Set the physical public-egress interface,
+weather coordinates and serial port hint there. Without weather coordinates,
+the weather adapter reports unavailable. Dry runs use `serial.port` (default
+`COM7`). The installed watchdog, repair command and live diagnostic tools
+follow the single present, healthy `USB\VID_0525&PID_A4A7` endpoint.
+Use `-Port` at installation or on a direct launch to pin a specific COM number. For older tasks with an
+obsolete fixed port, reinstall without `-Port` to enable automatic discovery.
+
+The public checkout also needs the local vendor
 `RJCP.SerialPortStream.dll` and either `TURZX.exe` or
 `TURZX.weatherfix.metrics.exe` alongside the repository root.
 
@@ -28,7 +32,7 @@ The recommended startup path is a Windows Scheduled Task:
 - Run level: `Highest`
 - Trigger: user logon at normal task priority (5)
 - Action: `wscript.exe` -> `tools\turzx_side_screen\StartSideScreenWatchdog-Hidden.vbs` -> `StartSideScreenWatchdog.ps1`
-- Default port: `COM7`
+- Default serial selection follows the panel across COM number changes.
 - Default installer mode: Hybrid command-204 updates at **1 Hz** with verified
   command-200 recovery baselines. After every stream start or watchdog restart,
   hard serial-session rebuilds run at frames **60, 120, and 180**; the long-term
@@ -228,10 +232,24 @@ For a frozen panel or an unexpectedly stopped task, run the bounded repair entry
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\repair-panel.ps1
 ```
 
-It verifies that `COM7` is still the one present and healthy
-`VID_0525&PID_A4A7` device, starts the registered one-hertz Hybrid mode, and
-returns only after exactly one stream process and a fresh Hybrid heartbeat are
-observed.
+It verifies the unique healthy panel, requests a restart from the running
+watchdog when available, and waits for one writer and a fresh 1 Hz Hybrid
+heartbeat on that port. Passing `-Port` requires that exact port.
+
+During a disconnect, the watchdog keeps its existing display and metrics
+checks running without repeatedly restarting the panel stack. On return it
+rechecks the current COM assignment, discards the previous session's fault
+and retry delay, and restores brightness and the full dashboard before delta
+updates. A quick reconnect on the same COM number can also be recognized
+from the device arrival time after a serial fault. Suspend, boot and shutdown
+resolve the device again before writing. The machine policy's legacy `-Port`
+argument is a hint unless the installer also supplied `-PinPort`.
+
+If Windows reports a driver error after moving USB sockets, compare the
+driver with the working instance of the panel. A conflicting driver can
+claim the same USB identity without exposing a usable serial port. Fix the
+driver binding before attempting a manual repair. The watchdog never writes
+to another serial device or resets a hub to work around a missing endpoint.
 
 Install:
 
@@ -242,7 +260,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-startup-ad
 The installer checks the runtime, registers the logon task, and installs the
 two machine scripts under
 `%SystemRoot%\System32\GroupPolicy\Machine\Scripts\TURZX.PanelPower`. Re-run
-the installer after changing the configured serial port or upgrading the power
+the installer after changing the pinned port or upgrading the power
 scripts. The directory contains `Boot.log` and `Shutdown.log` for the latest
 invocations. In Shutdown.log, `blank=200 finalBrightness=0` confirms that the
 host completed both the black frame and the final brightness write. Check the

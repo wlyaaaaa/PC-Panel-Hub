@@ -74,7 +74,7 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 . (Join-Path $PSScriptRoot '..\tools\turzx_side_screen\PanelMachinePowerPolicy.ps1')
-Set-TurzxMachinePowerPolicy -Root $Root -Port $Port
+Set-TurzxMachinePowerPolicy -Root $Root -Port $Port -PinPort:$portWasExplicit
 
 # Resume is owned exclusively by the long-running watchdog.
 # Disable the legacy event task if an older installation left it behind.  It

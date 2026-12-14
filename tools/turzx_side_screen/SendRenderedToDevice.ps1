@@ -12,7 +12,7 @@ $ErrorActionPreference = "Stop"
 
 . (Join-Path $PSScriptRoot 'PanelDevicePolicy.ps1')
 $Port = Get-TurzxConfiguredPort -Root $Root -Port $Port
-Get-TurzxVerifiedSerialEndpoint -Port $Port | Out-Null
+$Port = (Get-TurzxVerifiedSerialEndpoint -Port $PSBoundParameters['Port']).Port
 Assert-TurzxStreamStopped
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path

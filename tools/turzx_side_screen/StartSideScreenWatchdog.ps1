@@ -50,6 +50,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 . (Join-Path $PSScriptRoot 'PanelDevicePolicy.ps1')
+. (Join-Path $PSScriptRoot 'PanelMachinePowerPolicy.ps1')
+$script:turzxPinnedPort = $Port
+$script:turzxWaitingForPanel = $false
+$script:turzxEndpointId = $null
 $Port = Get-TurzxConfiguredPort -Root $Root -Port $Port
 
 $Root = (Resolve-Path -LiteralPath $Root).Path
@@ -534,6 +538,42 @@ function Stop-Stack {
             $script:turzxStopWorker = $null
         }
     }
+}
+
+function Update-TurzxPanelConnection {
+    param([switch]$CheckArrival)
+    try {
+        $endpoint = Get-TurzxNativeSerialEndpoint -Port $script:turzxPinnedPort
+    }
+    catch {
+        if (-not $script:turzxWaitingForPanel) { Write-WatchdogLog "TURZX waiting for panel: $($_.Exception.Message)" }
+        $script:turzxWaitingForPanel = $true
+        return 'Waiting'
+    }
+    $reconnected = $script:turzxWaitingForPanel -or ($script:turzxEndpointId -and
+        ($script:turzxEndpointId -ine $endpoint.InstanceId -or $script:Port -ine $endpoint.Port))
+    if ($CheckArrival -and -not $reconnected -and $script:turzxStackStartedUtc -ne [DateTime]::MinValue) {
+        # A quick replug into the same socket can reuse both the instance and COM number.
+        $arrival = Get-PnpDeviceProperty -InstanceId $endpoint.InstanceId -KeyName DEVPKEY_Device_LastArrivalDate -ErrorAction SilentlyContinue
+        if ($arrival -and $arrival.Data -is [datetime]) {
+            $reconnected = $arrival.Data.ToUniversalTime() -gt $script:turzxStackStartedUtc
+        }
+    }
+    if (-not $script:turzxEndpointId -or $reconnected) {
+        Write-WatchdogLog "TURZX connected port=$($endpoint.Port) reconnected=$reconnected"
+    }
+    $script:Port = $endpoint.Port
+    $script:turzxEndpointId = $endpoint.InstanceId
+    $script:turzxWaitingForPanel = $false
+    if ($reconnected) {
+        # An old session's terminal fault and endpoint cooldown do not belong to the new device.
+        $script:turzxSerialFaultRetryUtc = $null
+        $script:turzxSerialFaultConsumed = $true
+        $script:turzxSerialRecoveryLastAttemptUtc = [DateTime]::MinValue
+        $script:turzxBrightnessConsecutiveFailures = 0
+        return 'Reconnected'
+    }
+    return 'Ready'
 }
 
 function Get-TurzxExactSerialEndpoint {
@@ -2243,7 +2283,7 @@ Write-WatchdogLog "TURZX serial fault recovery policy=serial-fault-heartbeat-v1 
 
 if (-not $NoPowerEvents) {
     try {
-        $sleepReceiver = Start-SideScreenSleepReceiver -Side $scriptDir -Root $Root -Port $Port `
+        $sleepReceiver = Start-SideScreenSleepReceiver -Side $scriptDir -Root $Root -Port $script:turzxPinnedPort `
             -ServicePort $LConnectServicePort -BindingPath $hs2UsbTopologyBindingPath
         Write-WatchdogLog "registered native WM_POWERBROADCAST window for suspend/resume"
     }
@@ -2280,7 +2320,7 @@ try {
     Write-WatchdogLog "HS2 ordinary-window protection starts before controller and overlay verification"
     Start-HS2StartupWindowGuard
     # Let the serial panel render while the independent USB display is verified.
-    if (-not (Test-Path -LiteralPath $restartFlag -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath $restartFlag -PathType Leaf) -and (Update-TurzxPanelConnection) -ne 'Waiting') {
         $initialAttempt = Invoke-TurzxStackRestartAttempt -Reason "watchdog-start" -CheckFrameProgress
         if ($null -ne $initialAttempt) {
             $child = Set-TurzxChildHeartbeatStartupWindow -Child $initialAttempt.Child
@@ -2350,6 +2390,7 @@ try {
                         }
                         Start-Sleep -Seconds $ResumeDelaySeconds
                         Set-ActiveDisplayState -Reason ("resume-event-{0}" -f $eventType)
+                        if ((Update-TurzxPanelConnection) -eq 'Waiting') { continue }
                         $resumeAttempt = Invoke-TurzxStackRestartAttempt -Reason ("resume-event-{0}" -f $eventType) -StopProven
                         $child = Set-TurzxChildHeartbeatStartupWindow -Child $resumeAttempt.Child
                         if (-not $resumeAttempt.Succeeded) { $consecutiveFailures++ }
@@ -2372,6 +2413,7 @@ try {
                 $script:turzxForceRestart = $true
                 $consecutiveFailures = 0
                 $heartbeatFailures = 0
+                if ((Update-TurzxPanelConnection) -eq 'Waiting') { continue }
                 $restartAttempt = Invoke-TurzxStackRestartAttempt -Reason "restart-request"
                 $child = Set-TurzxChildHeartbeatStartupWindow -Child $restartAttempt.Child
                 if (-not $restartAttempt.Succeeded) {
@@ -2396,8 +2438,19 @@ try {
         Invoke-VddWindowReturnProtection
         Invoke-WallpaperEngineDisplayRecovery
 
-        if ($script:turzxSerialFaultRetryUtc -gt [DateTime]::UtcNow) { continue }
         $heartbeatHealth = Get-TurzxWatchdogHeartbeat
+        if (-not $heartbeatHealth.Healthy -or $script:turzxWaitingForPanel) {
+            $connection = Update-TurzxPanelConnection -CheckArrival:([bool]$heartbeatHealth.PSObject.Properties['SerialEndpointFault'] -or $null -ne $script:turzxSerialFaultRetryUtc)
+            if ($connection -eq 'Waiting') { continue }
+            if ($connection -eq 'Reconnected') {
+                $script:turzxForceRestart = $true
+                $attempt = Invoke-TurzxStackRestartAttempt -Reason 'panel-reconnected'
+                if ($null -ne $attempt) { $child = Set-TurzxChildHeartbeatStartupWindow -Child $attempt.Child }
+                $consecutiveFailures = $heartbeatFailures = $snapshotStaleHeartbeats = 0
+                continue
+            }
+        }
+        if ($script:turzxSerialFaultRetryUtc -gt [DateTime]::UtcNow) { continue }
         if ($null -ne $child -or $script:childHeartbeatObserved) {
             if ($null -ne $script:turzxSerialFaultRetryUtc -or
                 (-not $script:turzxSerialFaultConsumed -and $heartbeatHealth.PSObject.Properties['SerialEndpointFault'])) {

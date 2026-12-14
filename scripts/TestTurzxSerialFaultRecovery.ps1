@@ -16,7 +16,7 @@ $poll = [scriptblock]::Create(($statements[$afterHs2..($statements.Count - 1)] -
 . (Join-Path $side 'PanelDevicePolicy.ps1')
 $functions = @('Get-StreamHeartbeatHealth', 'Start-Stack', 'Invoke-TurzxStackRestartAttempt', 'Set-TurzxChildHeartbeatStartupWindow', 'Get-TurzxMonotonicMilliseconds',
     'Test-TurzxChildHeartbeatStartupDeadline', 'Get-TurzxWatchdogHeartbeat', 'Test-TurzxStreamRecovered', 'Invoke-TurzxFailureCircuitBreaker', 'Get-TurzxSnapshotStaleDecision',
-    'Invoke-TurzxSerialFaultRecovery', 'Invoke-TurzxSerialEndpointRecovery', 'Get-TurzxExactSerialEndpoint', 'Wait-TurzxExactSerialEndpointHealthy')
+    'Update-TurzxPanelConnection', 'Invoke-TurzxSerialFaultRecovery', 'Invoke-TurzxSerialEndpointRecovery', 'Get-TurzxExactSerialEndpoint', 'Wait-TurzxExactSerialEndpointHealthy')
 foreach ($definition in $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $functions }) {
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -24,6 +24,11 @@ $actions = [Collections.Generic.List[string]]::new()
 $Port = 'COM241'
 $instanceId = 'USB\VID_0525&PID_A4A7\TEST-ONLY'
 function Write-WatchdogLog { param($Message) }
+$script:turzxWaitingForPanel = $false
+$script:turzxPinnedPort = ''
+$script:turzxEndpointId = $instanceId
+function Get-TurzxNativeSerialEndpoint { param($Port) [pscustomobject]@{ Port = $script:Port; InstanceId = $instanceId } }
+function Get-PnpDeviceProperty { [CmdletBinding()]param($InstanceId, $KeyName) }
 function Start-Sleep { param($Seconds, $Milliseconds)
     if ($Seconds -notin @(3, 30)) { throw 'Unexpected recovery delay' }
     if ($script:frameDuringDelay) { Publish-TestFrame $script:frameDuringDelay; $script:frameDuringDelay = 0 }
@@ -66,11 +71,11 @@ $TurzxSerialRecoveryFailureThreshold = 3; $TurzxSerialRecoveryRetrySeconds = 300
 $script:turzxBrightnessConsecutiveFailures = $heartbeatFailures = $snapshotStaleHeartbeats = 0
 $child = Set-TurzxChildHeartbeatStartupWindow -Child (Start-HiddenProcess)
 $cases = @(
-    @{ Name = 'foreign port'; Port = 'COM242'; Offset = 4; ConfigCode = 0; Expected = 'stop-stack, brightness, launch-stack' }
-    @{ Name = 'previous worker'; Port = $Port; Offset = -1; ConfigCode = 0; Expected = 'stop-stack, brightness, launch-stack' }
+    @{ Name = 'foreign port'; Port = 'COM242'; Offset = 4; ConfigCode = 0; Expected = 'stop-stack, launch-stack' }
+    @{ Name = 'previous worker'; Port = $Port; Offset = -1; ConfigCode = 0; Expected = 'stop-stack, launch-stack' }
     @{ Name = 'DIFF timeout'; Port = $Port; Offset = 4; ConfigCode = 0; Expected = "exit-writer, verify-endpoint, restart:$instanceId, verify-endpoint, launch-stream" }
     @{ Name = 'endpoint cooldown'; Port = $Port; Offset = 4; ConfigCode = 0; Expected = 'exit-writer' }
-    @{ Name = 'missing endpoint health'; Port = $Port; Offset = 4; ConfigCode = $null; Expected = 'exit-writer, verify-endpoint, stop-stack, brightness, launch-stack' }
+    @{ Name = 'missing endpoint health'; Port = $Port; Offset = 4; ConfigCode = $null; Expected = 'exit-writer, verify-endpoint, stop-stack, launch-stack' }
 )
 try {
     foreach ($case in $cases) {
@@ -101,7 +106,7 @@ try {
     Set-Content $stackStdoutPath ('stage=stream-execute-start pid=8123 utc={0:o}' -f $script:turzxStackStartedUtc.AddSeconds(299))
     $script:testClockMs += (300L - 153L) * 1000
     do { . $poll } while ($false)
-    if (($actions -join ', ') -ne 'stop-stack, brightness, launch-stack') { throw 'A stalled startup must hit the hard deadline with one proved stop.' }
+    if (($actions -join ', ') -ne 'stop-stack, launch-stack') { throw 'A stalled startup must hit the hard deadline with one proved stop.' }
 
     $actions.Clear(); $script:turzxStackStartedUtc = [DateTime]::MinValue; $child = Set-TurzxChildHeartbeatStartupWindow -Child $null
     Publish-TestFrame 12
@@ -130,7 +135,7 @@ try {
     if ($actions.Count) { throw 'The active stream must survive its PowerShell parent exiting.' }
     $script:testClockMs += 15001
     do { . $poll } while ($false)
-    if (($actions -join ', ') -ne 'stop-stack, brightness, launch-stack') { throw 'A stream that actually stalls after parent exit must recover.' }
+    if (($actions -join ', ') -ne 'stop-stack, launch-stack') { throw 'A stream that actually stalls after parent exit must recover.' }
     Write-Host 'PASS busy startup deadline, orphan adoption, delay recheck, and real stream stall'
 }
 finally { Remove-Item -LiteralPath ($heartbeatPaths + $childPidPath + $stackStdoutPath + $pausedPath) -Force -ErrorAction SilentlyContinue }

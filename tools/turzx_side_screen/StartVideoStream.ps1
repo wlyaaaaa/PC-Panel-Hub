@@ -45,7 +45,7 @@ if ($HybridRefresh -and $Diff) {
 
 if (-not $DryRun) {
     Write-StreamStartupStage 'serial-endpoint-verify-start'
-    Get-TurzxVerifiedSerialEndpoint -Port $Port | Out-Null
+    $Port = (Get-TurzxVerifiedSerialEndpoint -Port $PSBoundParameters['Port']).Port
     Write-StreamStartupStage 'serial-endpoint-verify-done'
     Write-StreamStartupStage 'stream-stopped-assert-start'
     Assert-TurzxStreamStopped
