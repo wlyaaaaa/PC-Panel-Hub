@@ -26,7 +26,7 @@ The recommended startup path is a Windows Scheduled Task:
 
 - Task name: `TURZX SideScreen`
 - Run level: `Highest`
-- Trigger: user logon
+- Trigger: user logon at normal task priority (5)
 - Action: `wscript.exe` -> `tools\turzx_side_screen\StartSideScreenWatchdog-Hidden.vbs` -> `StartSideScreenWatchdog.ps1`
 - Default port: `COM7`
 - Default installer mode: Hybrid command-204 updates at **1 Hz** with verified
@@ -113,7 +113,12 @@ submits factual evidence for AI review through the local owner-action receipt. I
 not create a cold-power-cycle reminder. A verified native controller or a verified
 Windows display with a fresh overlay reports recovery for the same issue; a legacy
 reminder still requires the Windows display and overlay to recover.
-The TURZX brightness is restored before streaming starts.
+At login the serial panel starts alongside HS2 recovery once the power receiver and
+window guard are ready. Hybrid mode keeps the previous image dark until the sender
+has rendered the first frame and primes the panel at the configured brightness.
+Full-frame compatibility mode still restores brightness before starting the stream.
+The startup build cache checks source and executable contents and uses file paths,
+sizes and modification times for the installed .NET compiler and libraries.
 
 The HS2 policy never changes the physical primary display or the Sunshine MTT1337
 virtual display mode, resolution, refresh rate, HDR, scaling, or capture target.

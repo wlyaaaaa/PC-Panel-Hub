@@ -1765,7 +1765,9 @@ function Start-Stack {
     if ($sleepReceiver) { [Threading.Monitor]::Enter($sleepReceiver.StackGate) }
     try {
         if ($sleepReceiver -and $sleepReceiver.Suspending) { return }
-        if (-not $StreamOnly -and -not (Set-TurzxPanelBrightness -Brightness $ActiveBrightness)) {
+        # The hybrid sender restores brightness as it primes the first rendered
+        # frame. Opening COM early would light up the previous session's image.
+        if (-not $StreamOnly -and -not $HybridRefresh -and -not (Set-TurzxPanelBrightness -Brightness $ActiveBrightness)) {
             Write-WatchdogLog ("TURZX brightness restore failed reason={0}; starting stream for recovery" -f $Reason)
         }
         if ($sleepReceiver -and $sleepReceiver.Suspending) { return }
@@ -2148,6 +2150,10 @@ function Get-TurzxWatchdogHeartbeat {
     if ($health.Healthy) {
         if ($null -eq $script:turzxStackChild -and -not $script:childHeartbeatObserved -and
             ($previousFrame -eq 0 -or -not $health.Advanced)) {
+            # A stopped stream leaves a recent frame behind during a quick restart.
+            if (-not [Diagnostics.Process]::GetProcessesByName('TURZX.SideScreen.Stream').Length) {
+                return [pscustomobject]@{ Healthy = $false; Reason = 'stream-exited' }
+            }
             return [pscustomobject]@{ Healthy = $false; Pending = $true; Reason = 'orphan-frame-awaiting-progress' }
         }
         $script:childHeartbeatObserved = $true
@@ -2264,13 +2270,7 @@ $turzxSuspended = $false
 try {
     Write-WatchdogLog "HS2 ordinary-window protection starts before controller and overlay verification"
     Start-HS2StartupWindowGuard
-    Invoke-HS2ExclusiveWindowProtection
-    Invoke-VddWindowReturnProtection
-    Set-ActiveDisplayState -Reason "watchdog-start"
-    Invoke-HS2OverlayHealthCheck
-    Invoke-HS2ExclusiveWindowProtection
-    Invoke-VddWindowReturnProtection
-    Invoke-WallpaperEngineDisplayRecovery
+    # Let the serial panel render while the independent USB display is verified.
     if (-not (Test-Path -LiteralPath $restartFlag -PathType Leaf)) {
         $initialAttempt = Invoke-TurzxStackRestartAttempt -Reason "watchdog-start" -CheckFrameProgress
         if ($null -ne $initialAttempt) {
@@ -2278,6 +2278,13 @@ try {
             if (-not $initialAttempt.Succeeded) { $consecutiveFailures = 1 }
         }
     }
+    Invoke-HS2ExclusiveWindowProtection
+    Invoke-VddWindowReturnProtection
+    Set-ActiveDisplayState -Reason "watchdog-start"
+    Invoke-HS2OverlayHealthCheck
+    Invoke-HS2ExclusiveWindowProtection
+    Invoke-VddWindowReturnProtection
+    Invoke-WallpaperEngineDisplayRecovery
     while ($true) {
         Start-HS2StartupWindowGuard
         $eventType = 0

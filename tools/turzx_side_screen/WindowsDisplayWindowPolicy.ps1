@@ -110,7 +110,7 @@ function Enable-WindowsDisplayWindowPreservation {
     }
 
     $broadcasted = $false
-    if (-not $DryRun -and -not $SkipBroadcast) {
+    if ($changed.Count -gt 0 -and -not $SkipBroadcast) {
         $broadcasted = Send-WindowsDesktopSettingChange
     }
 
