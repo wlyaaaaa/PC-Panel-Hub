@@ -584,7 +584,7 @@ def _trust_cpu(cpu: Any) -> dict[str, Any]:
     item = _trust_item("cpu", "CPU", score, source, missing, fallback, _detail_from_missing("CPU", missing))
     if stale:
         item["status"] = "stale"
-        item["detail"] = "CPU 探针短暂失败，使用最近可信值"
+        item["detail"] = "CPU 部分指标沿用上次读数"
     return item
 
 
@@ -609,7 +609,7 @@ def _trust_gpu(gpu: Any) -> dict[str, Any]:
     item = _trust_item("gpu", "GPU", score, source, missing, fallback, _detail_from_missing("GPU", missing))
     if stale:
         item["status"] = "stale"
-        item["detail"] = "GPU 探针短暂失败，使用最近可信值"
+        item["detail"] = "GPU 部分指标沿用上次读数"
     return item
 
 
@@ -731,7 +731,7 @@ def _trust_disks(disks: Any) -> dict[str, Any]:
     item = _trust_item("disks", "磁盘", score, source, missing, False, _detail_from_missing("磁盘", missing))
     if stale:
         item["status"] = "stale"
-        item["detail"] = "磁盘温度探针短暂失败，使用最近可信值"
+        item["detail"] = "磁盘温度沿用上次读数"
     return item
 
 
