@@ -82,7 +82,7 @@ internal static class RenderPreview
         }
 
         string[] fpsStates = new string[] { "idle", "connecting", "stale", "error", "disabled", "active" };
-        string[] fpsTitles = new string[] { "等待游戏帧", "正在连接帧源", "帧数据已过期", "帧率采集异常", "帧率采集未启用", "帧率采集中" };
+        string[] fpsTitles = new string[] { "等待画面更新", "正在连接帧源", "帧数据已过期", "帧率采集异常", "帧率采集未启用", "帧率采集中" };
         for (int stateIndex = 0; stateIndex < fpsStates.Length; stateIndex++)
         {
             string expectedState = fpsStates[stateIndex];
@@ -110,7 +110,7 @@ internal static class RenderPreview
 
         string idleTitle = (string)fpsTitleMethod.Invoke(null, new object[] { "idle" });
         string idleDetail = (string)fpsDetailMethod.Invoke(null, new object[] { new FpsSnapshot { Status = "idle" }, "idle" });
-        if (idleTitle != "等待游戏帧" || idleDetail != "TimeAudit 正在等待游戏启动" || idleDetail.IndexOf("RT" + "SS", StringComparison.OrdinalIgnoreCase) >= 0)
+        if (idleTitle != "等待画面更新" || idleDetail != "TimeAudit 正在等待新帧" || idleDetail.IndexOf("RT" + "SS", StringComparison.OrdinalIgnoreCase) >= 0)
         {
             Console.Error.WriteLine("Unexpected idle FPS copy: " + idleTitle + " / " + idleDetail);
             return 11;

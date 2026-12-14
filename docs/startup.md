@@ -186,7 +186,7 @@ boot can hide the stale frame once Windows and the serial driver start.
 
 Metrics startup is health-based rather than process-name-based. If an old Python
 process is still visible while its HTTP endpoint is already dead, the launcher
-waits for port `18765` to release and starts a replacement. The watchdog allows
+waits for the configured `metrics.listenPort` to release and starts a replacement. The watchdog allows
 150 seconds by default for the first stream heartbeat. Recent startup progress
 can extend that wait up to 300 seconds.
 

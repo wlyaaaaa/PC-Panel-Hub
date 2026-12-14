@@ -198,7 +198,12 @@ namespace TURZX.SideScreen
             if (status != "active")
             {
                 Color statusColor = status == "error" ? GpuPink : status == "stale" ? CpuBlue : Dark;
-                DrawText(g, FpsStatusTitle(status), fonts.Sans20Bold, statusColor, x + 24, y + 48);
+                string title = FpsStatusTitle(status);
+                if (status == "error" && String.IsNullOrEmpty(fps.CaptureStatus))
+                    title = "帧数据读取失败";
+                else if (status == "error" && fps.CaptureStatus == "source_unavailable")
+                    title = "显卡检测源不可用";
+                DrawText(g, title, fonts.Sans20Bold, statusColor, x + 24, y + 48);
                 DrawText(g, FitText(g, FpsStatusDetail(fps, status), fonts.Sans12, 384), fonts.Sans12, Muted, x + 24, y + 80);
                 return;
             }
@@ -874,7 +879,7 @@ namespace TURZX.SideScreen
         private static string FpsStatus(FpsSnapshot fps)
         {
             string status = fps == null ? "" : Safe(fps.Status, "").Trim().ToLowerInvariant();
-            if (status == "active" || status == "idle" || status == "connecting" || status == "stale" || status == "error" || status == "disabled")
+            if (status == "active" || status == "idle" || status == "connecting" || status == "stale" || status == "error" || status == "disabled" || status == "waiting_frames")
             {
                 if (status == "active" && fps != null && !fps.Current.HasValue && !fps.Average.HasValue && !fps.Low1Percent.HasValue && !fps.FrameTimeMs.HasValue)
                 {
@@ -897,6 +902,10 @@ namespace TURZX.SideScreen
 
         private static string FpsStatusTitle(string status)
         {
+            if (status == "waiting_frames")
+            {
+                return "未收到前台帧";
+            }
             if (status == "active")
             {
                 return "帧率采集中";
@@ -917,7 +926,7 @@ namespace TURZX.SideScreen
             {
                 return "帧率采集未启用";
             }
-            return "等待游戏帧";
+            return "等待画面更新";
         }
 
         private static string FpsStatusDetail(FpsSnapshot fps, string status)
@@ -943,7 +952,7 @@ namespace TURZX.SideScreen
             {
                 return "配置 TIMEAUDIT_DSN 后启用 TimeAudit 帧数据";
             }
-            return String.IsNullOrWhiteSpace(suppliedDetail) ? "TimeAudit 正在等待游戏启动" : suppliedDetail;
+            return String.IsNullOrWhiteSpace(suppliedDetail) ? "TimeAudit 正在等待新帧" : suppliedDetail;
         }
 
         private static string FormatTemperature(double? value)
