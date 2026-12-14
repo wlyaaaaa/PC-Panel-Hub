@@ -19,6 +19,7 @@ import platform
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -469,11 +470,13 @@ def _assemble_snapshot(
         network["source"] = _append_source(network.get("source"), "pdh")
 
     fps = snapshot.get("fps")
-    fps_status = fps.get("status") if isinstance(fps, dict) else None
     if "fps" not in values:
         failure = next((error["error"] for error in errors if error["component"] == "fps"), None)
         fps.update(status="error" if failure else "connecting", detail=failure)
-    elif fps_status in {"stale", "error", "waiting_frames"}:
+    game_reading = _align_displayed_fps(fps)
+    _update_game_average(fps, game_reading)
+    fps_status = fps.get("status")
+    if "fps" in values and fps_status in {"stale", "error", "waiting_frames"}:
         errors.append(
             {
                 "component": "fps",
@@ -2355,13 +2358,16 @@ async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
                 SELECT h.timestamp,
                        h.measurement_quality::jsonb -> 'frame_source' -> 'foreground_match' AS frame_match,
                        h.measurement_quality::jsonb -> 'frame_source' ->> 'exe' AS frame_exe,
-                       h.current_fps,
-                       h.average_fps,
+                       h.measurement_quality -> 'frame_source' ->> 'pid' AS frame_pid,
+                       h.measurement_quality ? 'game_displayed_fps' AS game_sample,
+                       public.frame_rate(h.measurement_quality, h.average_fps, h.fps_capture_status,
+                                         h.current_fps, h.frametime_jitter) AS current_fps,
+                       public.frame_window(h.measurement_quality, h.average_fps, h.fps_capture_status,
+                                           h.current_fps, h.frametime_jitter) AS average_fps,
                        h.one_percent_low_fps,
                        h.frametime_ms,
-                       h.frametime_jitter,
-                       to_jsonb(h) ->> 'fps_capture_status' AS fps_capture_status,
-                       to_jsonb(h) ->> 'fps_capture_detail' AS fps_capture_detail
+                       h.fps_capture_status,
+                       h.fps_capture_detail
                 FROM public.fact_system_hardware AS h
                 ORDER BY timestamp DESC
                 LIMIT 1
@@ -2398,6 +2404,78 @@ async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
     return result
 
 
+def _read_displayed_fps() -> tuple[int, float | None, float, int] | None:
+    """Open TimeAudit's existing session mapping without creating one."""
+    import _winapi as win
+
+    try:
+        handle = win.OpenFileMapping(win.FILE_MAP_READ, False, "TimeAuditGameDisplayedFPS")
+        try:
+            view = win.MapViewOfFile(handle, win.FILE_MAP_READ, 0, 0, 16)
+            try:
+                pid, tick, fps = struct.unpack("<IId", ctypes.string_at(view, 16))
+            finally:
+                win.UnmapViewOfFile(view)
+        finally:
+            win.CloseHandle(handle)
+    except OSError:
+        return None
+    age = ((ctypes.windll.kernel32.GetTickCount() - tick) & 0xffffffff) / 1000
+    return pid, _positive_float_or_none(fps) if age <= 1 else None, age, tick
+
+
+def _update_game_average(fps: dict[str, Any], reading: tuple[int, Any] | None) -> None:
+    samples = _timeaudit_worker.__dict__.setdefault("display_samples", deque())
+    if reading is None:
+        samples.clear()
+        return
+    pid, stamp = reading
+    now = time.monotonic()
+    if samples and (samples[-1][1] != pid or now - samples[-1][0] > SNAPSHOT_MAX_AGE_SECONDS):
+        samples.clear()
+    while samples and now - samples[0][0] >= FPS_SAMPLE_FRESH_SECONDS:
+        samples.popleft()
+    if not samples or stamp != samples[-1][2]:
+        samples.append((now - fps["sample_age_seconds"], pid, stamp, fps["current"]))
+    fps["average"] = sum(s[3] for s in samples) / len(samples) if len(samples) >= 2 else None
+
+
+def _align_displayed_fps(fps: dict[str, Any]) -> tuple[int, Any] | None:
+    # Read at publication time. The database sampler can lag the overlay by several ticks.
+    frame_pid = fps.pop("_frame_pid", None)
+    game_sample = fps.pop("_game_sample", False)
+    sampled_at = fps.pop("_frame_at", None)
+    if os.name != "nt" or fps["status"] == "disabled":
+        return
+    live = _read_displayed_fps()
+    pid, current, age, tick = live or (0, None, None, None)
+    foreground_row = fps.get("frame_origin") == "前台画面"
+    if not (pid or game_sample or foreground_row):
+        return
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    foreground = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(wintypes.HWND(user32.GetForegroundWindow()), ctypes.byref(foreground))
+    same_row = foreground_row and foreground.value and str(foreground.value) == frame_pid
+    if pid and pid == foreground.value:
+        if not same_row or fps["status"] == "stale" or current is None:
+            fps.update(average=None, low_1_percent=None, frame_time_ms=None)
+        status = "active" if current is not None else "waiting_frames"
+        fps.update(current=current, source="timeaudit_overlay", status=status,
+                   capture_status=status, capture_detail="game_displayed_fps",
+                   frame_origin="前台画面", sample_age_seconds=age,
+                   detail="前台游戏实际显示帧率" if current is not None else "等待前台游戏的显示帧")
+        return (pid, tick) if current is not None else None
+    if game_sample and live is None and same_row:
+        age = _sample_age_seconds(sampled_at)
+        if age is not None and age <= 1 and fps["status"] == "active":
+            fps["sample_age_seconds"] = age
+            return foreground.value, sampled_at
+    if game_sample or (foreground_row and not same_row):
+        fps.update(current=None, average=None, low_1_percent=None, frame_time_ms=None,
+                   status="waiting_frames", frame_origin="归属未知", detail="等待当前前台画面的帧率")
+
+
 def read_fps_snapshot() -> dict[str, Any]:
     timeaudit = read_timeaudit_latest_snapshot()
     cache_status = (_empty_to_none(timeaudit.get("_status")) or "error").lower()
@@ -2416,6 +2494,9 @@ def read_fps_snapshot() -> dict[str, Any]:
         "capture_status": capture_status or None,
         "capture_detail": capture_detail,
         "frame_origin": timeaudit.get("frame_origin") or "归属未知",
+        "_frame_pid": timeaudit.get("frame_pid"),
+        "_game_sample": timeaudit.get("game_sample"),
+        "_frame_at": timeaudit.get("timestamp"),
         "sample_age_seconds": None,
         "detail": _empty_to_none(timeaudit.get("_detail")),
     }
@@ -2468,8 +2549,8 @@ def read_fps_snapshot() -> dict[str, Any]:
         base["status"] = "error"
         base["detail"] = "TimeAudit 帧采集器异常"
     elif capture_status == "active":
-        base["status"] = "error"
-        base["detail"] = "TimeAudit 报告帧采集活跃，但最新帧数值为空"
+        base["status"] = "waiting_frames"
+        base["detail"] = "等待完整的帧率采样"
     else:
         base["status"] = "error"
         base["detail"] = "TimeAudit 未提供帧采集健康状态"
