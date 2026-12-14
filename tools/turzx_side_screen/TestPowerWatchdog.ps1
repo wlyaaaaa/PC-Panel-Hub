@@ -1305,12 +1305,13 @@ if (@($script:mockHS2Writes | Where-Object { $_ -like "SetSecondaryScreen=*" }).
 }
 $script:mockHS2EndpointAvailable = $true
 
-# Suspend/Shutdown share this request and preserve the existing Windows mode.
+# Suspend and shutdown preserve the mode and only write native power controls.
 & {
     function Get-HS2NativePresentDevices { if ($present) { [pscustomobject]@{ Status = "OK" } } }
     function Get-HS2ControllerReadiness {
-        [pscustomobject]@{ Action = "Ready"; EndpointInstanceId = 'USB\VID_1A86&PID_AD23\mock' }
+        [pscustomobject]@{ Action = "Ready"; EndpointInstanceId = $endpoint }
     }
+    $endpoint = 'USB\VID_1A86&PID_AD23\mock'
     $script:mockHS2Secondary = $true
     $script:mockHS2Writes.Clear()
     $present = $false
@@ -1320,7 +1321,13 @@ $script:mockHS2EndpointAvailable = $true
     }
     $present = $true
     Invoke-HS2DisplayOff -BindingPath 'unused' | Out-Null
-    if (-not $script:mockHS2Secondary -or
+    if (-not $script:mockHS2Secondary -or $script:mockHS2Writes.Count) {
+        throw "Windows display mode rejects native power commands."
+    }
+    $endpoint = 'USB\VID_1CBE&PID_A068\mock'
+    $script:mockHS2Secondary = $false
+    Invoke-HS2DisplayOff -BindingPath 'unused' | Out-Null
+    if ($script:mockHS2Secondary -or
         ($script:mockHS2Writes -join ',') -ne 'SetOfflineModeClock=False,SetIsScreenOn=False') {
         throw "HS2 must turn off both outputs without re-enumerating its controller."
     }

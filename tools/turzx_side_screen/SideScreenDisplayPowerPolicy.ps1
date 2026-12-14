@@ -196,6 +196,10 @@ function Invoke-HS2DisplayOff {
     if ($controller.IsSecondaryScreen -ne $secondary) {
         return "skipped: L-Connect mode does not match the healthy HS2 endpoint"
     }
+    if ($secondary) {
+        # L-Connect rejects both native power commands in Windows display mode.
+        return "Windows display mode: left to Windows; physical power state unknown"
+    }
 
     # Keep the current controller mode. Switching it can reset power settings
     # and re-enumeration does not fit the system's suspend notification window.

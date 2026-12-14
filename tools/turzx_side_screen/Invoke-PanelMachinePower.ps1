@@ -25,20 +25,11 @@ $mutex = $null
 $ownsMutex = $false
 $turzxFailed = $false
 try {
-    if ($Phase -eq 'Boot' -and -not $DryRun) {
-        $mutex = [Threading.Mutex]::new($false, 'Global\TURZX.SideScreen.Watchdog')
-        try { $ownsMutex = $mutex.WaitOne(0) }
-        catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
-        if (-not $ownsMutex) {
-            Write-MachinePowerLog 'TURZX skipped: watchdog already owns startup.'
-            return
-        }
-    }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         try {
             Get-TurzxNativeSerialEndpoint -Port $Port | Out-Null
-            if (-not $DryRun) { Assert-TurzxStreamStopped }
+            if ($Phase -eq 'Shutdown' -and -not $DryRun) { Assert-TurzxStreamStopped }
             break
         }
         catch {
@@ -46,6 +37,17 @@ try {
             Start-Sleep -Milliseconds 250
         }
     } while ($true)
+    # Cold device discovery can outlast logon. Only claim an unowned startup
+    # for the actual write; an existing watchdog takes precedence.
+    if ($Phase -eq 'Boot' -and -not $DryRun) {
+        try { $mutex = [Threading.Mutex]::new($true, 'Global\TURZX.SideScreen.Watchdog', [ref]$ownsMutex) }
+        catch [UnauthorizedAccessException] { $ownsMutex = $false }
+        if (-not $ownsMutex) {
+            Write-MachinePowerLog "TURZX skipped: watchdog already owns startup. elapsedMs=$($clock.ElapsedMilliseconds)"
+            return
+        }
+        Assert-TurzxStreamStopped
+    }
     $options = @('--port', $Port, '--brightness', '0', '--rjcp-dll', (Join-Path $PSScriptRoot 'RJCP.SerialPortStream.dll'))
     if ($Phase -eq 'Shutdown') { $options += '--blank' }
     if ($DryRun) { $options += '--dry-run' }
