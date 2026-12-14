@@ -47,9 +47,10 @@ try {
         }
     } while ($true)
     $options = @('--port', $Port, '--brightness', '0', '--rjcp-dll', (Join-Path $PSScriptRoot 'RJCP.SerialPortStream.dll'))
+    if ($Phase -eq 'Shutdown') { $options += '--blank' }
     if ($DryRun) { $options += '--dry-run' }
     $receipt = & (Join-Path $PSScriptRoot 'TURZX.SideScreen.Power.exe') @options
-    if ($LASTEXITCODE -ne 0) { throw "TURZX brightness command failed: $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { throw "TURZX power command failed: $LASTEXITCODE" }
     Write-MachinePowerLog "$receipt elapsedMs=$($clock.ElapsedMilliseconds)"
 }
 catch {

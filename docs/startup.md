@@ -97,7 +97,7 @@ explicit 3-second compatibility fallback and is never selected automatically.
 | --- | --- | --- |
 | Active | 健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，复发或未恢复时留给 AI 判断。 | stream running at the configured brightness (`170` by default) |
 | Suspend | offline clock and screen output off in the current controller mode | the owned stream releases COM and command `123` sets brightness to `0` |
-| Shutdown/restart, including Windows Update restart | System shutdown script turns off the offline clock and screen output if the controller is healthy | System shutdown script sets brightness to `0` |
+| Shutdown/restart, including Windows Update restart | System shutdown script turns off the offline clock and screen output if the controller is healthy | System shutdown script primes the serial panel, sets brightness to `0`, overwrites the last image with a black command-200 frame and sets brightness to `0` again |
 | Boot, before logon | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |
 
 The ordinary-window preservation policies run independently of secondary-mode activation and overlay-process readiness once the display identities are unambiguous. Ordinary windows follow the active physical desktop, falling back to the virtual desktop when the physical display disconnects. The guard corrects stranded windows and saved restore positions without waiting for streaming to stop. Empty snapshots are safe no-ops. Native Bubbles, Emerald Veil backgrounds, physical blackout layers, instrument overlays, Wallpaper Engine and the shell are not ordinary windows and must not be moved or minimized by either VDD return or the HS2 guard. The policies preserve ordinary apps without changing display topology. The existing watchdog loads the shared policy at startup; a deployed policy revision uses one controlled restart through the existing startup entry, not an extra guard or periodic script reloader.
@@ -174,7 +174,10 @@ the resume notifications are merged, the same watchdog restores the displays
 and normal 1 Hz streaming. Installation disables the legacy Resume task.
 
 Local Computer Group Policy runs the startup and shutdown commands as Local
-System, independent of the signed-in watchdog. The boot action and watchdog
+System, independent of the signed-in watchdog. The shutdown action uses
+`--brightness 0 --blank` on one exclusive connection. Brightness alone leaves
+the old image in panel memory. Boot and suspend skip the full black frame.
+The boot action and watchdog
 share the watchdog's existing mutex. If the boot action starts first, the
 watchdog waits for it to release the mutex before restoring brightness. If
 Windows has already started the watchdog, the boot action leaves it in control.
@@ -238,7 +241,8 @@ two machine scripts under
 `%SystemRoot%\System32\GroupPolicy\Machine\Scripts\TURZX.PanelPower`. Re-run
 the installer after changing the configured serial port or upgrading the power
 scripts. The directory contains `Boot.log` and `Shutdown.log` for the latest
-invocations. An `OK command=123` line confirms the host serial write. Check the
+invocations. In Shutdown.log, `blank=200 finalBrightness=0` confirms that the
+host completed both the black frame and the final brightness write. Check the
 physical panels during a Windows sleep/wake cycle and a restart to verify the
 hardware and the actual Windows triggers.
 
