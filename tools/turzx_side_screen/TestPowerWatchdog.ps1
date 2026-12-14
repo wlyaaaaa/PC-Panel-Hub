@@ -510,7 +510,7 @@ $guardWindows[4].PlacementLeft = 100
 $guardWindows[4].PlacementTop = 100
 $guardWindows[4].PlacementRight = 1300
 $guardWindows[4].PlacementBottom = 900
-$guardPlan = Get-HS2ExclusiveWindowGuardPlan `
+$guardPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities `
     -Monitors @($primaryMonitor, $hs2Monitor) `
     -Windows $guardWindows `
     -OverlayProcessIds @(900)
@@ -534,7 +534,7 @@ if ($guardPlan.Actions.Count -ne 1 -or
 # Repeated placement dispatches must stop fighting a window that returns to HS2.
 $bounceHistory = @{}
 $bounceNow = [DateTime]::Parse('2026-10-20T00:00:00Z').ToUniversalTime()
-$bounceArgs = @{ Monitors=@($primaryMonitor,$hs2Monitor); Windows=@($guardWindows[1]); CorrectionHistory=$bounceHistory }
+$bounceArgs = @{ MonitorIdentities=$monitorIdentities; Monitors=@($primaryMonitor,$hs2Monitor); Windows=@($guardWindows[1]); CorrectionHistory=$bounceHistory }
 foreach ($attempt in 0..3) {
     $bouncePlan = Get-HS2ExclusiveWindowGuardPlan @bounceArgs -NowUtc $bounceNow.AddSeconds($attempt)
     $expected = if ($attempt -lt 3) { 'Move' } else { 'Minimize' }
@@ -563,13 +563,13 @@ if ((Get-HS2ExclusiveWindowGuardPlan @bounceArgs -NowUtc $bounceNow.AddSeconds(3
     throw 'An expired backoff must allow ordinary protection to resume.'
 }
 $reusedWindow = $guardWindows[1].PSObject.Copy(); $reusedWindow.ProcessId = 999
-if ((Get-HS2ExclusiveWindowGuardPlan -Monitors $bounceArgs.Monitors -Windows @($reusedWindow) `
+if ((Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities -Monitors $bounceArgs.Monitors -Windows @($reusedWindow) `
         -CorrectionHistory $bounceHistory -NowUtc $bounceNow.AddSeconds(6)).Actions[0].Action -cne 'Move') {
     throw 'A reused HWND owned by a different process must not inherit a previous backoff.'
 }
 $slowHistory = @{}
 Register-HS2WindowGuardCorrection -History $slowHistory -Action $guardPlan.Actions[0] -NowUtc $bounceNow.AddSeconds(-61)
-if ((Get-HS2ExclusiveWindowGuardPlan -Monitors $bounceArgs.Monitors -Windows $bounceArgs.Windows `
+if ((Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities -Monitors $bounceArgs.Monitors -Windows $bounceArgs.Windows `
         -CorrectionHistory $slowHistory -NowUtc $bounceNow).Actions[0].Action -cne 'Move') {
     throw 'An isolated old correction must not count as a current bounce.'
 }
@@ -585,6 +585,9 @@ $overlapHs2 = [pscustomobject]@{
     Left = 2880; Top = 0; Right = 5168; Bottom = 1048
     WorkLeft = 2880; WorkTop = 0; WorkRight = 5168; WorkBottom = 1048
 }
+$overlapIds = @($monitorIdentities[0].PSObject.Copy(), $monitorIdentities[1].PSObject.Copy())
+$overlapIds[0].DeviceName = $overlapMain.DeviceName
+$overlapIds[1].DeviceName = $overlapHs2.DeviceName
 $offscreenOverlay = New-GuardWindow -Hwnd 800 -ProcessId 900 -ProcessName 'HS2.CrystalOverlay' `
     -ClassName 'Static' -MonitorDevice 'hs2'
 # MonitorFromWindow can return the nearest HS2 device even when the old
@@ -599,7 +602,7 @@ foreach ($bounds in @(
     $offscreenOverlay.PlacementTop = $bounds[1]
     $offscreenOverlay.PlacementRight = $bounds[2]
     $offscreenOverlay.PlacementBottom = $bounds[3]
-    $offscreenPlan = Get-HS2ExclusiveWindowGuardPlan -Monitors @($overlapMain, $overlapHs2) `
+    $offscreenPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $overlapIds -Monitors @($overlapMain, $overlapHs2) `
         -Windows @($offscreenOverlay) -OverlayProcessIds @(900)
     if ($offscreenPlan.OverlayPlacementStatus -cne 'drifted' -or
         $offscreenPlan.MisplacedOverlayWindows.Count -ne 1 -or $offscreenPlan.Actions.Count -ne 0) {
@@ -608,7 +611,7 @@ foreach ($bounds in @(
 }
 $offscreenOverlay.PlacementLeft = 2924; $offscreenOverlay.PlacementTop = 44
 $offscreenOverlay.PlacementRight = 4361; $offscreenOverlay.PlacementBottom = 242
-$onscreenPlan = Get-HS2ExclusiveWindowGuardPlan -Monitors @($overlapMain, $overlapHs2) `
+$onscreenPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $overlapIds -Monitors @($overlapMain, $overlapHs2) `
     -Windows @($offscreenOverlay) -OverlayProcessIds @(900)
 if ($onscreenPlan.OverlayPlacementStatus -cne 'healthy') {
     throw 'An HS2 overlay inside the current target geometry must remain healthy.'
@@ -617,7 +620,7 @@ $overlapExplorer = New-GuardWindow -Hwnd 801 -ProcessId 801 -ProcessName 'explor
     -ClassName 'CabinetWClass' -MonitorDevice 'main'
 $overlapExplorer.PlacementLeft = 1104; $overlapExplorer.PlacementTop = 638
 $overlapExplorer.PlacementRight = 3048; $overlapExplorer.PlacementBottom = 1808
-$overlapPlan = Get-HS2ExclusiveWindowGuardPlan -Monitors @($overlapMain, $overlapHs2) -Windows @($overlapExplorer)
+$overlapPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $overlapIds -Monitors @($overlapMain, $overlapHs2) -Windows @($overlapExplorer)
 if ($overlapPlan.Actions.Count -ne 1 -or $overlapPlan.Actions[0].Action -ne 'Move' -or
     $overlapPlan.Actions[0].Right -gt 2880 -or $overlapPlan.Actions[0].Bottom -gt 1740 -or
     $overlapPlan.Actions[0].Left -lt 0 -or $overlapPlan.Actions[0].Top -lt 0) {
@@ -639,11 +642,11 @@ foreach ($excludedCase in @('minimized', 'maximized', 'hidden', 'wallpaper', 'sh
             }
         }
     }
-    $excludedPlan = Get-HS2ExclusiveWindowGuardPlan -Monitors @($overlapMain, $overlapHs2) -Windows @($excludedOverlap)
+    $excludedPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $overlapIds -Monitors @($overlapMain, $overlapHs2) -Windows @($excludedOverlap)
     if ($excludedPlan.Actions.Count -ne 0) { throw "Cross-screen protection must ignore $excludedCase." }
 }
 
-$preOverlayGuardPlan = Get-HS2ExclusiveWindowGuardPlan `
+$preOverlayGuardPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities `
     -Monitors @($primaryMonitor, $hs2Monitor) `
     -Windows @($guardWindows[1])
 if ($preOverlayGuardPlan.TargetMonitorDevice -cne $hs2Monitor.DeviceName -or
@@ -660,7 +663,7 @@ $misplacedOverlay = New-GuardWindow `
     -ProcessName "HS2.CrystalOverlay" `
     -ClassName "Static" `
     -MonitorDevice $primaryMonitor.DeviceName
-$geometryGuardPlan = Get-HS2ExclusiveWindowGuardPlan `
+$geometryGuardPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities `
     -Monitors @($primaryMonitor, $hs2Monitor) `
     -Windows @($misplacedOverlay, $guardWindows[1]) `
     -OverlayProcessIds @(900)
@@ -681,7 +684,7 @@ $hiddenMisplacedOverlay = New-GuardWindow `
     -ClassName "Static" `
     -MonitorDevice $primaryMonitor.DeviceName `
     -Visible $false
-$hiddenOverlayPlan = Get-HS2ExclusiveWindowGuardPlan `
+$hiddenOverlayPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities `
     -Monitors @($primaryMonitor, $hs2Monitor) `
     -Windows @($hiddenMisplacedOverlay, $guardWindows[1]) `
     -OverlayProcessIds @(900)
@@ -692,7 +695,7 @@ if ($hiddenOverlayPlan.OverlayPlacementStatus -cne "not-visible" -or
 
 $targetOnlyMonitor = $hs2Monitor.PSObject.Copy()
 $targetOnlyMonitor.IsPrimary = $true
-$targetOnlyPlan = Get-HS2ExclusiveWindowGuardPlan `
+$targetOnlyPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities `
     -Monitors @($targetOnlyMonitor) `
     -Windows @($guardWindows[0], $guardWindows[1]) `
     -OverlayProcessIds @(900)
@@ -759,14 +762,14 @@ foreach ($protectedName in @('Bubbles', 'Bubbles.scr', 'EmeraldVeil', 'PrimaryOl
     $protectedWindow.PlacementTop = $hs2Monitor.Top
     $protectedWindow.PlacementRight = $hs2Monitor.Right
     $protectedWindow.PlacementBottom = $hs2Monitor.Bottom
-    $hs2ProtectedPlan = Get-HS2ExclusiveWindowGuardPlan -Monitors @($primaryMonitor, $hs2Monitor) `
+    $hs2ProtectedPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities -Monitors @($primaryMonitor, $hs2Monitor) `
         -Windows @($protectedWindow) -OverlayProcessIds @()
     if ($hs2ProtectedPlan.Actions.Count -ne 0) { throw "HS2 guard must preserve desktop protection: $protectedName" }
 }
 if (Test-HS2ExclusiveWindowGuardExclusion -Window $vddOrdinaryWindow -OverlayProcessIds $emptyOverlayIds) {
     throw 'The desktop protection exception must not exempt ordinary application windows.'
 }
-$emptyGuardPlan = Get-HS2ExclusiveWindowGuardPlan -Monitors @() -Windows @() -OverlayProcessIds @()
+$emptyGuardPlan = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities @() -Monitors @() -Windows @() -OverlayProcessIds @()
 if ($emptyGuardPlan.Actions.Count -ne 0) { throw 'Empty display/window snapshots must have no window actions.' }
 $straddlingMainWindow = New-GuardWindow `
     -Hwnd 9 `
@@ -862,9 +865,9 @@ $vddOnlyPlan = Get-VddWindowReturnPlan `
     -Monitors @($mttMonitor) `
     -Windows @($vddOrdinaryWindow) `
     -MonitorIdentities @($windowGuardMonitorIdentities[2])
-if ($vddOnlyPlan.Status -cne 'physical-main-unavailable' -or
+if ($vddOnlyPlan.Status -cne 'active' -or
     $vddOnlyPlan.Actions.Count -ne 0) {
-    throw 'VDD-only operation must preserve ordinary windows until the physical main returns.'
+    throw 'VDD-only operation must leave windows already on the virtual desktop alone.'
 }
 $emptyVddReturnPlan = Get-VddWindowReturnPlan `
     -Monitors @() `
@@ -2765,14 +2768,13 @@ $exclusiveProtectionAst = @(
 )[0]
 & {
     $NoWindowPreservationPolicy = $false
-    $script:hs2WindowGuardTargetMonitorDevice = 'hs2'; $script:hs2WindowGuardSafeMonitorDevice = 'main'
     $script:hs2WindowGuardLastStatus = $null; $script:hs2WindowGuardLastFailure = $null
     function Get-HS2OverlayProcess { [pscustomobject]@{Id=91} }
     function Write-WatchdogLog { param($Message) }
     function Test-DesktopContinuityWorker { $script:workerAlive }
     function Invoke-HS2ExclusiveWindowGuard {
-        param($PreferredTargetMonitorDevice, $PreferredSafeMonitorDevice, $OverlayProcessIds, [switch]$DryRun)
-        if ($PreferredTargetMonitorDevice -ne 'hs2' -or $PreferredSafeMonitorDevice -ne 'main' -or $OverlayProcessIds[0] -ne 91) { throw 'Guard identity arguments lost' }
+        param($OverlayProcessIds, [switch]$DryRun)
+        if ($OverlayProcessIds[0] -ne 91) { throw 'Guard identity arguments lost' }
         $script:guardReadOnly = $DryRun.IsPresent
         [pscustomobject]@{Status='ready';TargetMonitorDevice='hs2';SafeMonitorDevice='main';OverlayPlacementStatus='drifted';OverlayVisibleWindowCount=1;AppliedActions=@();FailedActions=@();BackoffEvents=@()}
     }
@@ -2828,16 +2830,6 @@ foreach ($pattern in @('EnableRaisingEvents = true', 'Process.GetCurrentProcess(
     if ($launcherSource -notmatch [regex]::Escape($pattern)) { throw "TURZX parent-liveness hardening missing: $pattern" }
 }
 $startupWindowGuardText = Get-Content -LiteralPath $startupWindowGuard -Raw
-& {
-    $script:hs2GuardArguments = @{}; $script:rememberedGuardCalls = 0
-    function Invoke-HS2ExclusiveWindowGuard { param($PreferredTargetMonitorDevice, $PreferredSafeMonitorDevice)
-        if ($script:rememberedGuardCalls++ -gt 0 -and ($PreferredTargetMonitorDevice -ne 'hs2' -or $PreferredSafeMonitorDevice -ne 'main')) { throw 'Worker must retain target/safe identities across missing monitor results.' }
-        if ($script:rememberedGuardCalls -eq 1) { [pscustomobject]@{TargetMonitorDevice='hs2';SafeMonitorDevice='main'} } else { [pscustomobject]@{TargetMonitorDevice=$null;SafeMonitorDevice=$null} }
-    }
-    $workerAst = [System.Management.Automation.Language.Parser]::ParseInput($startupWindowGuardText, [ref]$null, [ref]$null)
-    . ([scriptblock]::Create($workerAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-RememberedHS2WindowGuard' }, $true).Extent.Text))
-    1..3 | ForEach-Object { Invoke-RememberedHS2WindowGuard | Out-Null }
-}
 foreach ($pattern in @(
         "Invoke-HS2ExclusiveWindowGuard",
         "ParentStartTimeUtcTicks",

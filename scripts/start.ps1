@@ -86,7 +86,6 @@ if (-not $Direct) {
         else {
             $outDir = Join-Path $Root "tools\turzx_side_screen\out"
             New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-            Set-Content -LiteralPath (Join-Path $outDir "restart-on-start.flag") -Value (Get-Date -Format "o") -Encoding ASCII
             & schtasks.exe /End /TN $TaskName *> $null
             Start-Sleep -Milliseconds 600
 
@@ -102,6 +101,9 @@ if (-not $Direct) {
                 throw "Unable to reclaim the previous side-screen watchdog (exit $LASTEXITCODE)."
             }
             Start-Sleep -Milliseconds 600
+            # Only the replacement watchdog should consume this request. The old
+            # one would otherwise race the stopper for the same stack stop lock.
+            Set-Content -LiteralPath (Join-Path $outDir "restart-on-start.flag") -Value (Get-Date -Format "o") -Encoding ASCII
             & schtasks.exe /Run /TN $TaskName
             if ($LASTEXITCODE -eq 0) {
                 Write-Host ("Started scheduled task: {0}" -f $TaskName)

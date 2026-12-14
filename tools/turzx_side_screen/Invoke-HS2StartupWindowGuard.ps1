@@ -159,20 +159,10 @@ try {
         $wallpaperRestartResult = [string]$previous.WallpaperRestartResult
     }
 } catch { } # Older state files have no restart history.
-$script:hs2GuardArguments = @{}
-function Invoke-RememberedHS2WindowGuard {
-    $result = Invoke-HS2ExclusiveWindowGuard @script:hs2GuardArguments
-    foreach ($property in @('TargetMonitorDevice', 'SafeMonitorDevice')) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$result.$property)) {
-            $script:hs2GuardArguments["Preferred$property"] = [string]$result.$property
-        }
-    }
-    return $result
-}
 try {
     while ([DateTime]::UtcNow -lt $deadline -and (Test-ParentAlive)) {
         try {
-            $hs2 = Invoke-RememberedHS2WindowGuard
+            $hs2 = Invoke-HS2ExclusiveWindowGuard
             $vdd = Invoke-VddWindowReturnGuard
             $totalMoves += @($hs2.AppliedActions).Count + @($vdd.AppliedActions).Count
             $hs2Moves = @($hs2.AppliedActions | Where-Object Action -eq 'Move')
