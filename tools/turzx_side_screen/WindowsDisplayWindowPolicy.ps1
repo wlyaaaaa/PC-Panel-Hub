@@ -1,4 +1,4 @@
-﻿Set-StrictMode -Version Latest
+Set-StrictMode -Version Latest
 
 function Get-WindowsDisplayWindowPreservationPlan {
     @(
@@ -691,6 +691,9 @@ function Test-HS2ExclusiveWindowGuardExclusion {
     }
 
     $processName = [string]$Window.ProcessName
+    if ($processName -eq 'explorer' -and $className -in @('Button','SIBTranslucentLayer')) {
+        return $true
+    }
     return $processName -in @(
         "Bubbles",
         "Bubbles.scr",
@@ -710,9 +713,8 @@ function Get-HS2ExclusiveWindowGuardPlan {
         [object[]]$Monitors,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()]
         [object[]]$Windows,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$MonitorIdentities,
         [AllowNull()][object]$OverlayProcessIds,
-        [string]$PreferredTargetMonitorDevice,
-        [string]$PreferredSafeMonitorDevice,
         [hashtable]$CorrectionHistory = @{},
         [datetime]$NowUtc = [DateTime]::UtcNow
     )
@@ -729,84 +731,44 @@ function Get-HS2ExclusiveWindowGuardPlan {
                 -not [string]::IsNullOrWhiteSpace([string]$_.MonitorDevice)
             }
     )
-    $visibleTargetGroup = @(
-        $overlayWindows |
-            Where-Object { [bool]$_.IsVisible } |
-            Group-Object -Property MonitorDevice |
-            Sort-Object `
-                @{ Expression = "Count"; Descending = $true }, `
-                @{ Expression = "Name"; Descending = $false }
-    ) | Select-Object -First 1
-    $targetDevice = if (-not [string]::IsNullOrWhiteSpace(
-            $PreferredTargetMonitorDevice) -and
-        @($Monitors | Where-Object {
-                [string]$_.DeviceName -ceq
-                $PreferredTargetMonitorDevice
-            }).Count -gt 0) {
-        $PreferredTargetMonitorDevice
-    }
-    else {
-        $geometryTarget = @(
-            $Monitors |
-                Where-Object {
-                    ([int]$_.Right - [int]$_.Left) -eq 2288 -and
-                    ([int]$_.Bottom - [int]$_.Top) -eq 1048
-                } |
-                Sort-Object `
-                    @{ Expression = "IsPrimary"; Descending = $false }, `
-                    @{ Expression = "DeviceName"; Descending = $false }
-        ) | Select-Object -First 1
-        if ($null -ne $geometryTarget) {
-            [string]$geometryTarget.DeviceName
+    # DISPLAY numbers and overlay locations can both be reassigned on disconnect.
+    # Match only live, unambiguous monitor identities from this snapshot.
+    $targets = @()
+    $physical = @()
+    $virtual = @()
+    foreach ($monitor in $Monitors) {
+        $ids = @($MonitorIdentities | Where-Object { $_.DeviceName -ceq $monitor.DeviceName })
+        if ($ids.Count -ne 1) { continue }
+        if (Test-WindowGuardMonitorHardwareId $ids[0] 'TUR0000') {
+            $targets += $monitor
         }
-        elseif ($null -ne $visibleTargetGroup) {
-            [string]$visibleTargetGroup.Name
+        elseif (Test-WindowGuardMonitorHardwareId $ids[0] 'PHLC34B') {
+            $physical += $monitor
         }
-        else {
-            $hiddenTargetGroup = @(
-                $overlayWindows |
-                    Group-Object -Property MonitorDevice |
-                    Sort-Object `
-                        @{ Expression = "Count"; Descending = $true }, `
-                        @{ Expression = "Name"; Descending = $false }
-            ) | Select-Object -First 1
-            if ($null -ne $hiddenTargetGroup) {
-                [string]$hiddenTargetGroup.Name
-            }
-            else {
-                $null
-            }
+        elseif (Test-WindowGuardMonitorHardwareId $ids[0] 'MTT1337') {
+            $virtual += $monitor
         }
     }
-    if ([string]::IsNullOrWhiteSpace([string]$targetDevice)) {
+    # Prefer the same physical destination as the independent VDD return pass.
+    $destinations = $physical
+    if ($physical.Count -eq 0) { $destinations = $virtual }
+    if ($targets.Count -ne 1 -or
+        ($targets[0].Right - $targets[0].Left) -ne 2288 -or
+        ($targets[0].Bottom - $targets[0].Top) -ne 1048 -or
+        ($Monitors.Count -gt 1 -and $destinations.Count -ne 1)) {
         return [pscustomobject]@{
             Status = "overlay-monitor-unavailable"
             TargetMonitorDevice = $null
-            SafeMonitorDevice = $PreferredSafeMonitorDevice
+            SafeMonitorDevice = $null
             OverlayPlacementStatus = "target-unavailable"
             OverlayVisibleWindowCount = 0
             MisplacedOverlayWindows = @()
             Actions = @()
         }
     }
-
-    $targetMonitor = @(
-        $Monitors |
-            Where-Object {
-                [string]$_.DeviceName -ceq $targetDevice
-            }
-    ) | Select-Object -First 1
-    if ($null -eq $targetMonitor) {
-        return [pscustomobject]@{
-            Status = "overlay-monitor-missing"
-            TargetMonitorDevice = $targetDevice
-            SafeMonitorDevice = $PreferredSafeMonitorDevice
-            OverlayPlacementStatus = "target-missing"
-            OverlayVisibleWindowCount = 0
-            MisplacedOverlayWindows = @()
-            Actions = @()
-        }
-    }
+    $targetMonitor = $targets[0]
+    $targetDevice = [string]$targetMonitor.DeviceName
+    $safeMonitor = if ($destinations.Count -eq 1) { $destinations[0] }
 
     # Windows can silently remap an already-running top-level overlay window
     # to the primary monitor when the display topology changes.  Process
@@ -847,38 +809,6 @@ function Get-HS2ExclusiveWindowGuardPlan {
     }
     else {
         "healthy"
-    }
-
-    $safeMonitor = $null
-    if (-not [string]::IsNullOrWhiteSpace($PreferredSafeMonitorDevice)) {
-        $safeMonitor = @(
-            $Monitors |
-                Where-Object {
-                    [string]$_.DeviceName -ceq $PreferredSafeMonitorDevice -and
-                    [string]$_.DeviceName -cne $targetDevice
-                }
-        ) | Select-Object -First 1
-    }
-    if ($null -eq $safeMonitor) {
-        $safeMonitor = @(
-            $Monitors |
-                Where-Object {
-                    [bool]$_.IsPrimary -and
-                    [string]$_.DeviceName -cne $targetDevice
-                }
-        ) | Select-Object -First 1
-    }
-    if ($null -eq $safeMonitor) {
-        $safeMonitor = @(
-            $Monitors |
-                Where-Object {
-                    [string]$_.DeviceName -cne $targetDevice
-                } |
-                Sort-Object @{ Expression = {
-                    ([int]$_.WorkRight - [int]$_.WorkLeft) *
-                    ([int]$_.WorkBottom - [int]$_.WorkTop)
-                }; Descending = $true }
-        ) | Select-Object -First 1
     }
 
     $actions = New-Object "System.Collections.Generic.List[object]"
@@ -1002,7 +932,7 @@ function Get-HS2ExclusiveWindowGuardPlan {
         }
         TargetMonitorDevice = $targetDevice
         SafeMonitorDevice = if ($null -eq $safeMonitor) {
-            $PreferredSafeMonitorDevice
+            $null
         }
         else {
             [string]$safeMonitor.DeviceName
@@ -1135,20 +1065,6 @@ function Get-VddWindowReturnPlan {
             $mainDeviceNames -contains [string]$_.DeviceName
         }
     )
-    if ($mainMonitors.Count -ne 1) {
-        return [pscustomobject]@{
-            Status = if ($mainMonitors.Count -eq 0) {
-                'physical-main-unavailable'
-            }
-            else {
-                'physical-main-ambiguous'
-            }
-            MainMonitorDevice = $null
-            VddMonitorDevice = $null
-            Actions = @()
-        }
-    }
-
     $vddDeviceNames = @(
         $MonitorIdentities |
             Where-Object {
@@ -1164,30 +1080,33 @@ function Get-VddWindowReturnPlan {
             $vddDeviceNames -contains [string]$_.DeviceName
         }
     )
-    if ($vddMonitors.Count -ne 1) {
-        return [pscustomobject]@{
-            Status = if ($vddMonitors.Count -eq 0) {
-                'vdd-unavailable'
-            }
-            else {
-                'vdd-ambiguous'
-            }
-            MainMonitorDevice = [string]$mainMonitors[0].DeviceName
-            VddMonitorDevice = $null
-            Actions = @()
-        }
+    $main = if ($mainMonitors.Count -eq 1) { $mainMonitors[0] }
+    $vdd = if ($vddMonitors.Count -eq 1) { $vddMonitors[0] }
+    $hs2Names = @($MonitorIdentities | Where-Object {
+        Test-WindowGuardMonitorHardwareId $_ 'TUR0000'
+    } | ForEach-Object { $_.DeviceName })
+    $hs2 = @($Monitors | Where-Object { $_.DeviceName -in $hs2Names })
+    $result = [pscustomobject]@{
+        Status = 'active'
+        MainMonitorDevice = if ($main) { $main.DeviceName } else { $null }
+        VddMonitorDevice = if ($vdd) { $vdd.DeviceName } else { $null }
+        Actions = @()
     }
+    if ($mainMonitors.Count -gt 1) { $result.Status = 'physical-main-ambiguous' }
+    elseif ($vddMonitors.Count -gt 1) { $result.Status = 'vdd-ambiguous' }
+    elseif ($main -and $vdd -and $main.DeviceName -eq $vdd.DeviceName) {
+        $result.Status = 'main-vdd-device-collision'
+    }
+    elseif (-not $main -and -not $vdd) { $result.Status = 'physical-main-unavailable' }
+    elseif ($Monitors.Count -ne ($mainMonitors.Count + $vddMonitors.Count + $hs2.Count)) {
+        # One of the active paths still has no matching identity during enumeration.
+        $result.Status = 'vdd-unavailable'
+    }
+    if ($result.Status -ne 'active') { return $result }
 
-    $mainMonitor = $mainMonitors[0]
-    $vddMonitor = $vddMonitors[0]
-    if ([string]$mainMonitor.DeviceName -ceq [string]$vddMonitor.DeviceName) {
-        return [pscustomobject]@{
-            Status = 'main-vdd-device-collision'
-            MainMonitorDevice = [string]$mainMonitor.DeviceName
-            VddMonitorDevice = [string]$vddMonitor.DeviceName
-            Actions = @()
-        }
-    }
+    # Windows normally places apps on VDD itself when the panel disconnects.
+    # Use the same pass to catch stranded frames even if only one screen remains.
+    $mainMonitor = if ($main) { $main } else { $vdd }
     $mainWidth = [Math]::Max(
         1,
         [int]$mainMonitor.WorkRight - [int]$mainMonitor.WorkLeft)
@@ -1211,42 +1130,54 @@ function Get-VddWindowReturnPlan {
         }
 
         $visibleBounds = Get-WindowGuardVisibleBounds -Window $window
-        $isVddOwned = [string]$window.MonitorDevice -ceq [string]$vddMonitor.DeviceName
-        $intersectsVdd = Test-WindowGuardBoundsIntersectMonitor `
-            -Bounds $visibleBounds `
-            -Monitor $vddMonitor
-        if (-not $isVddOwned -and -not $intersectsVdd) {
+        $isMaximized = $window.PSObject.Properties['IsMaximized'] -and $window.IsMaximized
+        $hasSavedBounds = $isMaximized -or $window.IsMinimized
+        $normal = if ($hasSavedBounds) {
+            [pscustomobject]@{
+                Left = $window.PlacementLeft; Top = $window.PlacementTop
+                Right = $window.PlacementRight; Bottom = $window.PlacementBottom
+            }
+        } else { $visibleBounds }
+
+        # HS2 runs first, with its own retry policy. Do not re-dispatch its
+        # asynchronous moves or override a protected window's backoff.
+        if ($hs2.Count -eq 1 -and ($window.MonitorDevice -eq $hs2[0].DeviceName -or
+            (-not $hasSavedBounds -and (Test-WindowGuardBoundsIntersectMonitor $visibleBounds $hs2[0])))) {
             continue
         }
+        $onVdd = $main -and $vdd -and $window.MonitorDevice -eq $vdd.DeviceName
+        $crossesVdd = $main -and $vdd -and -not $hasSavedBounds -and
+            (Test-WindowGuardBoundsIntersectMonitor $visibleBounds $vdd)
+        # Minimized and maximized restore rectangles include invisible resize
+        # borders. Do not fight an app for a few pixels around the desktop edge.
+        $restoreOutside = $hasSavedBounds -and (
+            $normal.Left -lt $mainMonitor.Left - 16 -or $normal.Top -lt $mainMonitor.Top - 16 -or
+            $normal.Right -gt $mainMonitor.Right + 16 -or $normal.Bottom -gt $mainMonitor.Bottom + 16)
+        # The nearest monitor can be the destination even with just a sliver
+        # still visible, or the title bar stranded above the desktop.
+        $offscreen = $visibleBounds.Right -lt $mainMonitor.Left + 32 -or
+            $visibleBounds.Left -gt $mainMonitor.Right - 32 -or
+            $visibleBounds.Top -gt $mainMonitor.Bottom - 32 -or
+            $visibleBounds.Top -lt $mainMonitor.Top - 16
+        if (-not ($onVdd -or $crossesVdd -or $offscreen -or $restoreOutside)) { continue }
 
-        if ($isVddOwned) {
-            $width = [Math]::Min($mainWidth, [Math]::Max(1, $placementWidth))
-            $height = [Math]::Min($mainHeight, [Math]::Max(1, $placementHeight))
-            $offsetX = [Math]::Max(
-                0,
-                [Math]::Min(
-                    $mainWidth - $width,
-                    [int]$window.PlacementLeft - [int]$vddMonitor.WorkLeft))
-            $offsetY = [Math]::Max(
-                0,
-                [Math]::Min(
-                    $mainHeight - $height,
-                    [int]$window.PlacementTop - [int]$vddMonitor.WorkTop))
+        if ($main -and $vdd -and ($onVdd -or $restoreOutside) -and
+            (Test-WindowGuardBoundsIntersectMonitor $normal $vdd) -and
+            -not (Test-WindowGuardBoundsIntersectMonitor $normal $mainMonitor)) {
+            $width = [Math]::Min($mainWidth, $placementWidth)
+            $height = [Math]::Min($mainHeight, $placementHeight)
+            $left = $mainMonitor.WorkLeft + [Math]::Max(0, [Math]::Min(
+                $mainWidth - $width, [int]$window.PlacementLeft - $vdd.WorkLeft))
+            $top = $mainMonitor.WorkTop + [Math]::Max(0, [Math]::Min(
+                $mainHeight - $height, [int]$window.PlacementTop - $vdd.WorkTop))
             $placement = [pscustomobject]@{
-                Left = [int]$mainMonitor.WorkLeft + $offsetX
-                Top = [int]$mainMonitor.WorkTop + $offsetY
-                Right = [int]$mainMonitor.WorkLeft + $offsetX + $width
-                Bottom = [int]$mainMonitor.WorkTop + $offsetY + $height
+                Left=$left; Top=$top; Right=$left+$width; Bottom=$top+$height
             }
         }
         else {
-            # MonitorFromWindow picks the majority monitor.  A window can still
-            # visibly spill into VDD, so translate its saved placement just far
-            # enough to contain the DWM-rendered frame on the physical main.
-            $placement = Get-WindowGuardMainContainmentPlacement `
-                -Window $window `
-                -VisibleBounds $visibleBounds `
-                -MainMonitor $mainMonitor
+            # DWM's maximized frame does not describe the saved normal size.
+            $placement = Get-WindowGuardMainContainmentPlacement -Window $window `
+                -VisibleBounds $normal -MainMonitor $mainMonitor
         }
         [void]$actions.Add([pscustomobject]@{
                 Action = 'Move'
@@ -1260,12 +1191,8 @@ function Get-VddWindowReturnPlan {
             })
     }
 
-    return [pscustomobject]@{
-        Status = 'active'
-        MainMonitorDevice = [string]$mainMonitor.DeviceName
-        VddMonitorDevice = [string]$vddMonitor.DeviceName
-        Actions = $actions.ToArray()
-    }
+    $result.Actions = $actions.ToArray()
+    return $result
 }
 
 function Register-HS2WindowGuardCorrection {
@@ -1297,8 +1224,6 @@ function Register-HS2WindowGuardCorrection {
 function Invoke-HS2ExclusiveWindowGuard {
     param(
         [AllowNull()][object]$OverlayProcessIds,
-        [string]$PreferredTargetMonitorDevice,
-        [string]$PreferredSafeMonitorDevice,
         [switch]$DryRun
     )
 
@@ -1334,8 +1259,7 @@ function Invoke-HS2ExclusiveWindowGuard {
     $planArguments = @{
         Monitors = $monitors
         Windows = $windows
-        PreferredTargetMonitorDevice = $PreferredTargetMonitorDevice
-        PreferredSafeMonitorDevice = $PreferredSafeMonitorDevice
+        MonitorIdentities = @($nativeMethods::CaptureMonitorIdentities())
         CorrectionHistory = $history
         NowUtc = $now
     }
@@ -1449,6 +1373,7 @@ function Invoke-VddWindowReturnGuard {
     $dispatchedCount = $applied.Count
     if (-not $DryRun -and $dispatchedCount -gt 0) {
         $pending = @($applied.ToArray())
+        $destination = if ($plan.MainMonitorDevice) { $plan.MainMonitorDevice } else { $plan.VddMonitorDevice }
         $verified = New-Object 'System.Collections.Generic.List[object]'
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         do {
@@ -1467,7 +1392,14 @@ function Invoke-VddWindowReturnGuard {
             $remainingHandles = @($remainingPlan.Actions | ForEach-Object { [int64]$_.Hwnd })
             $next = @()
             foreach ($action in $pending) {
-                if ($remainingPlan.Status -eq 'active' -and [int64]$action.Hwnd -notin $remainingHandles) {
+                if ($remainingPlan.Status -eq 'active' -and
+                    $remainingPlan.MainMonitorDevice -eq $plan.MainMonitorDevice -and
+                    $remainingPlan.VddMonitorDevice -eq $plan.VddMonitorDevice -and
+                    [int64]$action.Hwnd -notin $remainingHandles -and
+                    @($readbackWindows | Where-Object {
+                        $_.Hwnd -eq $action.Hwnd -and $_.ProcessId -eq $action.ProcessId -and
+                        $_.MonitorDevice -eq $destination
+                    }).Count -eq 1) {
                     [void]$verified.Add($action)
                 }
                 else { $next += $action }

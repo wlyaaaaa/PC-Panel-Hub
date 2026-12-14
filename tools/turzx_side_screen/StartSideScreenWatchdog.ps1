@@ -104,8 +104,6 @@ $script:hs2ActiveLastVerifiedUtc = [DateTime]::MinValue
 $script:hs2ActiveConsecutiveFailures = 0
 $script:hs2ActiveCurrentRetrySeconds = $HS2ActiveRetrySeconds
 $script:hs2OverlayRebindRequired = $false
-$script:hs2WindowGuardTargetMonitorDevice = $null
-$script:hs2WindowGuardSafeMonitorDevice = $null
 $script:hs2WindowGuardLastStatus = $null
 $script:hs2WindowGuardLastFailure = $null
 $script:vddWindowGuardLastStatus = $null
@@ -1449,25 +1447,12 @@ function Invoke-HS2ExclusiveWindowProtection {
 
     try {
         $guardArguments = @{
-            PreferredTargetMonitorDevice = $script:hs2WindowGuardTargetMonitorDevice
-            PreferredSafeMonitorDevice = $script:hs2WindowGuardSafeMonitorDevice
             DryRun = (Test-DesktopContinuityWorker)
         }
         if ($overlayProcessIds.Count -gt 0) {
             $guardArguments.OverlayProcessIds = $overlayProcessIds
         }
         $result = Invoke-HS2ExclusiveWindowGuard @guardArguments
-        if (-not [string]::IsNullOrWhiteSpace(
-                [string]$result.TargetMonitorDevice)) {
-            $script:hs2WindowGuardTargetMonitorDevice =
-                [string]$result.TargetMonitorDevice
-        }
-        if (-not [string]::IsNullOrWhiteSpace(
-                [string]$result.SafeMonitorDevice)) {
-            $script:hs2WindowGuardSafeMonitorDevice =
-                [string]$result.SafeMonitorDevice
-        }
-
         if ([string]$result.OverlayPlacementStatus -ceq "drifted") {
             # Let the existing display-rebind path recreate every overlay
             # window from the verified HS2 geometry on the next watchdog
