@@ -32,9 +32,19 @@ PC Panel Hub is intentionally split into small local processes:
      activity alone does not identify a game or prove the collector failed.
      Read errors, unavailable GPU telemetry and stale samples remain distinct.
      The FPS worker reuses one read connection, discards it on errors and
-     reconnects on the next refresh. The card labels the same hardware row's
-     frame_source.foreground_match and exe, including background wallpaper.
-     Missing attribution stays unknown. No foreground-window guess or filtering.
+     reconnects on the next refresh. The database rate comes from TimeAudit's
+     `public.frame_rate`. It uses the game's displayed FPS when recorded and
+     multi-frame measurements for legacy or non-game samples. The card keeps
+     the hardware row's foreground, background wallpaper or unknown attribution.
+   - At publication the large game number reads the overlay's existing
+     `TimeAuditGameDisplayedFPS` mapping, which updates faster than the database.
+     Only a matching foreground PID and a reading at most one second old count.
+     A missing display count or a switch away clears the game reading. If the
+     mapping cannot be opened, a matching game sample from the database has
+     the same one-second limit. The game average uses at least two distinct
+     display readings from the current foreground run over the last ten
+     seconds. It resets on a switch or a missing reading. Other averages use
+     `public.frame_window`. Frame time and 1% low require a matching fresh row.
    - Publishes the live projection and writes data trust diagnostics to
      `out\data-trust.jsonl` on a separate worker that picks up the latest generation.
 

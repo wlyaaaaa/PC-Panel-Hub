@@ -24,7 +24,9 @@ For HS2 Code 43, `scripts/repair-hs2.ps1` checks the saved topology;
 FPS is optional TimeAudit data. Supply `TIMEAUDIT_DSN`, or both
 `TIMEAUDIT_DB_USER` and `TIMEAUDIT_DB_PASSWORD` in the local environment;
 missing credentials leave that source unavailable. The panel reads this source
-only and does not store the database password.
+only and does not store the database password. Install TimeAudit's
+`frame_minutes.sql` for `public.frame_rate` and `public.frame_window`. Run the collector
+in the same Windows session as the game overlay for its live displayed count.
 
 The recommended startup path is a Windows Scheduled Task:
 
