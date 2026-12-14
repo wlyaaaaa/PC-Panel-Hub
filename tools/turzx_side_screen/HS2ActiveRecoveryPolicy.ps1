@@ -229,6 +229,53 @@ function Test-WallpaperEngineLayoutAligned {
     return $true
 }
 
+function Test-WallpaperDriverRecovery {
+    param($Client, [datetime]$NowUtc)
+
+    # A renderer can report success yet retain a washed-out swap chain. Match
+    # a failed DXGI reinitialization on one thread to an actual NVIDIA restart.
+    try {
+        $path = Join-Path (Split-Path -Parent $Client.Path) 'log.txt'
+        $modified = [IO.File]::GetLastWriteTimeUtc($path)
+        if ($modified.Ticks -lt $Client.StartTicks -or ($NowUtc-$modified).TotalMinutes -gt 3) { return $false }
+        $lost = @{}
+        $failed = @{}
+        $incident = $null
+        foreach ($line in Get-Content -LiteralPath $path -Tail 256 -ErrorAction Stop) {
+            if ($line -notmatch '^([\dT:Z.-]+), (\d+): DXGI (device lost in render loop|failed init: 887a0004|finish recovery: 1)') { continue }
+            $stamp = [datetimeoffset]::Parse($Matches[1]).UtcDateTime
+            if ($stamp.Ticks -lt $Client.StartTicks -or ($NowUtc-$stamp).TotalMinutes -gt 3) { continue }
+            $thread = $Matches[2]
+            switch ($Matches[3]) {
+                'device lost in render loop' { $lost[$thread] = $stamp; $failed[$thread] = $false }
+                'failed init: 887a0004' { $failed[$thread] = $true }
+                'finish recovery: 1' {
+                    if ($lost[$thread] -and $failed[$thread] -and ($NowUtc-$stamp).TotalSeconds -ge 15) {
+                        $incident = $lost[$thread]
+                    }
+                }
+            }
+        }
+        if (-not $incident) { return $false }
+        # SetupAPI records local time. Check the successful device restart in
+        # its installation section, not ordinary monitor or HDR mode changes.
+        $restart = $null
+        $date = $null
+        foreach ($line in Get-Content -LiteralPath (Join-Path $env:windir 'INF\setupapi.dev.log') -Tail 4096 -ErrorAction Stop) {
+            if ($line -match '^>>>\s+Section start (\d{4}/\d{2}/\d{2})') {
+                $date = $Matches[1]; $restart = $null
+            }
+            elseif ($date -and $line -match '\{Restarting Devices\} ([\d:.]+)') {
+                $restart = [datetime]::Parse("$date $($Matches[1])", [cultureinfo]::InvariantCulture).ToUniversalTime()
+            }
+            elseif ($restart -and $line -match 'Restart verified: PCI\\VEN_10DE&' -and
+                [math]::Abs(($restart-$incident).TotalSeconds) -le 10) { return $true }
+        }
+    }
+    catch { return $false }
+    return $false
+}
+
 function Get-WallpaperEngineKeepAliveDecision {
     param(
         [int]$ProcessCount,
@@ -237,7 +284,8 @@ function Get-WallpaperEngineKeepAliveDecision {
         [double]$MissingSeconds,
         [int]$FaultyShutdown,
         [double]$SecondsSinceRestart,
-        [bool]$EpisodeRestarted
+        [bool]$EpisodeRestarted,
+        [bool]$DriverRecovered = $false
     )
     if ($ProcessCount -gt 1) { return 'ambiguous' }
     if ($ProcessCount -eq 0 -and $FaultyShutdown -ne 1) { return 'manual-exit' }
@@ -246,6 +294,7 @@ function Get-WallpaperEngineKeepAliveDecision {
     $reason = if ($ProcessCount -eq 0) { 'crashed' }
         elseif ($HungSeconds -ge 60) { 'hung' }
         elseif ($MismatchSeconds -ge 60) { 'mismatch' }
+        elseif ($DriverRecovered) { 'driver-recovered' }
         else { return 'healthy' }
     if ($EpisodeRestarted) { return 'already-attempted' }
     if ($SecondsSinceRestart -lt 900) { return 'cooldown' }

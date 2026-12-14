@@ -143,6 +143,8 @@ $wallpaperLastRestartUtc = [DateTime]::MinValue
 $wallpaperMismatchSince = [DateTime]::MinValue
 $wallpaperHungSince = [DateTime]::MinValue
 $wallpaperHungOwner = ''
+$driverProbeUtc = [datetime]::MinValue
+$driverRecoveryPending = $false
 $wallpaperMissingSince = [DateTime]::MinValue
 $wallpaperLayoutStatus = 'waiting-for-render-windows'
 $wallpaperRestartReason = ''
@@ -212,7 +214,11 @@ try {
             $renderWindows = @(if ($null -ne $client) { $native::CaptureWallpaperWindows($client.Id) })
             $layoutAligned = Test-WallpaperEngineLayoutAligned -Monitors $monitors -Windows $renderWindows
             $hungOwner = if ($null -eq $client) { '' } else { '{0}|{1}' -f $client.Id,$client.StartTicks }
-            if ($hungOwner -cne $wallpaperHungOwner) { $wallpaperHungOwner = $hungOwner; $wallpaperHungSince = [DateTime]::MinValue }
+            if ($hungOwner -cne $wallpaperHungOwner) {
+                $wallpaperHungOwner = $hungOwner
+                $wallpaperHungSince = [DateTime]::MinValue
+                $driverRecoveryPending = $false
+            }
             $uiHung = $null -ne $client -and $native::WallpaperUiHung($client.Id)
             if (-not $uiHung) { $wallpaperHungSince = [DateTime]::MinValue }
             elseif ($wallpaperHungSince -eq [DateTime]::MinValue) { $wallpaperHungSince = $now }
@@ -223,13 +229,19 @@ try {
             if ($processCount -ne 0) { $wallpaperMissingSince = [DateTime]::MinValue }
             elseif ($wallpaperMissingSince -eq [DateTime]::MinValue) { $wallpaperMissingSince = $now }
             $faultyShutdown = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\WallpaperEngine' -Name faultyShutdown -ErrorAction SilentlyContinue
+            $stable = $processCount -eq 1 -and $layoutAligned -and -not $uiHung -and ($now-$episodeSince).TotalSeconds -ge 15
+            if ($stable -and -not $driverRecoveryPending -and $now -ge $driverProbeUtc) {
+                $driverProbeUtc = $now.AddSeconds(15)
+                $driverRecoveryPending = Test-WallpaperDriverRecovery -Client $client -NowUtc $now
+            }
             $decision = Get-WallpaperEngineKeepAliveDecision -ProcessCount $processCount -FaultyShutdown ([int]$faultyShutdown) `
+                -DriverRecovered ($stable -and $driverRecoveryPending) `
                 -HungSeconds $(if ($wallpaperHungSince -eq [DateTime]::MinValue) { 0 } else { ($now-$wallpaperHungSince).TotalSeconds }) `
                 -MismatchSeconds $(if ($wallpaperMismatchSince -eq [DateTime]::MinValue) { 0 } else { ($now-$wallpaperMismatchSince).TotalSeconds }) `
                 -MissingSeconds $(if ($wallpaperMissingSince -eq [DateTime]::MinValue) { 0 } else { ($now-$wallpaperMissingSince).TotalSeconds }) `
                 -SecondsSinceRestart ($now-$wallpaperLastRestartUtc).TotalSeconds -EpisodeRestarted $wallpaperRestarted
             $wallpaperLayoutStatus = $decision
-            if ($decision -in @('hung','mismatch','crashed')) {
+            if ($decision -in @('hung','mismatch','crashed','driver-recovered')) {
                 $wallpaperRestarted = $true; $wallpaperLastRestartUtc = $now; $wallpaperRestartCount++
                 $wallpaperRestartReason = $decision
                 $wallpaperRestartResult = Restart-WallpaperEngine -Client $client

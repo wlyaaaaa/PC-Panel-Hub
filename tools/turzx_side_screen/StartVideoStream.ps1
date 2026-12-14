@@ -119,7 +119,7 @@ if ([string]::IsNullOrWhiteSpace($cscPath)) {
 Write-StreamStartupStage 'csc-select-done'
 
 $usePrimaryOutput = !$hasExplicitExecutablePath
-if ($usePrimaryOutput -and [IO.File]::Exists($exePath) -and
+if ($DryRun -and $usePrimaryOutput -and [IO.File]::Exists($exePath) -and
     (Get-Process 'TURZX.SideScreen.Stream' -ErrorAction SilentlyContinue)) {
     try {
         # An elevated stream's process path is unavailable to ordinary dry runs.
@@ -150,19 +150,30 @@ if ($useFrameworkCompiler) {
 $compileOptions += @($references | ForEach-Object { '/r:' + $_ })
 $cacheBuild = $usePrimaryOutput -and $useFrameworkCompiler
 $reusable = $false
+function Get-StreamBuildHash([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($Path))).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
 if ($cacheBuild) {
     $stampPath = "$exePath.build"
-    $buildInputs = @($cscPath) + $references + $sources
+    $frameworkInputs = @($cscPath) + $references
     $compilerConfig = "$cscPath.config"
-    if (Test-Path -LiteralPath $compilerConfig -PathType Leaf) { $buildInputs += $compilerConfig }
+    if ([IO.File]::Exists($compilerConfig)) { $frameworkInputs += $compilerConfig }
     $getBuildKey = {
-        $hashes = @(Get-FileHash -LiteralPath $buildInputs | ForEach-Object { '{0} {1}' -f $_.Hash, $_.Path })
-        return (($compileOptions + $hashes) -join [char]10)
+        # Avoid scanning the installed .NET binaries on the first frame's path.
+        # Windows services these files. Check project sources and output by content.
+        $framework = foreach ($path in $frameworkInputs) {
+            $info = [IO.FileInfo]::new($path)
+            '{0} {1} {2}' -f $info.Length, $info.LastWriteTimeUtc.Ticks, $path
+        }
+        $hashes = foreach ($path in $sources) { '{0} {1}' -f (Get-StreamBuildHash $path), $path }
+        return (($compileOptions + $framework + $hashes) -join [char]10)
     }
     $buildKey = & $getBuildKey
     if ((Test-Path -LiteralPath $stampPath -PathType Leaf) -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         try {
-            $artifactHash = (Get-FileHash -LiteralPath $exePath).Hash
+            $artifactHash = Get-StreamBuildHash $exePath
             $reusable = [IO.File]::ReadAllText($stampPath) -ceq ($artifactHash + [char]10 + $buildKey)
         }
         catch {
@@ -190,7 +201,7 @@ else {
         }
         if ($cacheBuild) {
             if ((& $getBuildKey) -cne $buildKey) { throw 'Stream build inputs changed during compilation.' }
-            $artifactHash = (Get-FileHash -LiteralPath $buildPath).Hash
+            $artifactHash = Get-StreamBuildHash $buildPath
             if ([IO.File]::Exists($exePath)) { [IO.File]::Replace($buildPath, $exePath, [NullString]::Value) }
             else { [IO.File]::Move($buildPath, $exePath) }
             try { [IO.File]::WriteAllText($stampPath, ($artifactHash + [char]10 + $buildKey)) }
