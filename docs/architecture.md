@@ -72,6 +72,10 @@ PC Panel Hub is intentionally split into small local processes:
      cannot suppress replacement; startup waits for the configured metrics port to release.
 
 6. `StartSideScreenWatchdog.ps1`
+   - Resolves the single healthy TURZX endpoint on startup, resume and loss
+     of stream health. A changed USB instance or COM assignment starts a new
+     session with a full image. While the endpoint is missing or ambiguous,
+     only the panel restart waits. See [startup and recovery](startup.md).
    - Checks collector progress independently of the renderer. The private
      loopback `/health` reports the collector PID, snapshot sequence, and
      monotonic age of the latest publication. The recovery worker verifies
@@ -106,7 +110,7 @@ their timestamps are null.
   header or body write has `2250ms` to cover the configured `2000ms` driver timeout and
   return its result. This is the installed **1 Hz**
   default. The verified command-200-only path remains an explicit **3-second compatibility fallback**,
-  leaving COM7 idle headroom after the measured ~2.3s send.
+  leaving serial idle headroom after the measured ~2.3s send.
 - After every process/watchdog start, frames **60, 120, and 180** rebuild the serial
   session and send one verified full baseline. These bounded warmup corrections target
   a physical panel that missed a new host session without degrading steady cadence;

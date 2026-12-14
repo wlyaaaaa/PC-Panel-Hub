@@ -30,18 +30,8 @@ $heartbeatPaths = @(
     (Join-Path $streamOut "stream-heartbeat.json")
 )
 
-$serial = @(Get-CimInstance Win32_SerialPort -ErrorAction Stop | Where-Object { [string]$_.DeviceID -ieq $Port })
-if ($serial.Count -ne 1) {
-    throw "Fast repair requires exactly one $Port serial endpoint; found $($serial.Count)."
-}
-$instanceId = [string]$serial[0].PNPDeviceID
-if ($instanceId -notmatch '(?i)^USB\\VID_0525&PID_A4A7\\') {
-    throw "Fast repair refused unexpected $Port identity: $instanceId"
-}
-$device = Get-PnpDevice -InstanceId $instanceId -ErrorAction Stop
-if ($device.Present -ne $true -or [string]$device.Status -ne 'OK' -or [int]$device.ConfigManagerErrorCode -ne 0) {
-    throw "Fast repair requires healthy exact TURZX COM device: present=$($device.Present) status=$($device.Status) problem=$($device.ConfigManagerErrorCode)"
-}
+$pinnedPort = if ($PSBoundParameters.ContainsKey('Port')) { $Port }
+$endpoint = Get-TurzxVerifiedSerialEndpoint -Port $pinnedPort
 
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 $registeredArguments = if ($null -eq $task) {
@@ -95,7 +85,8 @@ if ($liveWatchdogOwner) {
     Write-Host ("Requested in-place stack recycle from live watchdog PID={0}; HS2/display ownership preserved." -f $watchdogPid)
 }
 else {
-    & (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $startPath -Root $Root -TaskName $TaskName -Port $Port -HybridRefresh
+    $portArgs = if ($pinnedPort) { @('-Port', $pinnedPort) }
+    & (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $startPath -Root $Root -TaskName $TaskName -HybridRefresh @portArgs
     if ($LASTEXITCODE -ne 0) {
         throw "scripts\start.ps1 failed with exit code $LASTEXITCODE."
     }
@@ -143,7 +134,7 @@ do {
     if ($null -ne $task -and [string]$task.State -eq 'Running' -and
         $restartRequestAcknowledged -and $postRepairStackOwner -and
         $streams.Count -eq 1 -and $null -ne $heartbeat -and
-        [string]$heartbeat.status -eq 'ok' -and [string]$heartbeat.transport_mode -eq 'hybrid_diff_204_full_200' -and
+        [string]$heartbeat.port -ieq $endpoint.Port -and [string]$heartbeat.status -eq 'ok' -and [string]$heartbeat.transport_mode -eq 'hybrid_diff_204_full_200' -and
         [bool]$heartbeat.send_attempted -and [int]$heartbeat.frame -ge 2 -and
         [int]$heartbeat.period_ms -ge 500 -and [int]$heartbeat.period_ms -le 2000) {
         Write-Host ("repair-panel healthy task={0} stackOwnerPid={1} streamPid={2} frame={3} period_ms={4} transport={5}" -f `

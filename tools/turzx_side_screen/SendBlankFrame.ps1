@@ -41,7 +41,8 @@ if ($DryRun) {
 }
 
 $sender = Join-Path $scriptDir "SendRenderedToDevice.ps1"
-powershell -NoProfile -ExecutionPolicy Bypass -File $sender -Root $Root -Port $Port -DevCode $DevCode -PngPath $blankPng -TimeoutMs $TimeoutMs
+$portArgs = if ($PSBoundParameters.ContainsKey('Port')) { @('-Port', $Port) }
+powershell -NoProfile -ExecutionPolicy Bypass -File $sender -Root $Root -DevCode $DevCode -PngPath $blankPng -TimeoutMs $TimeoutMs @portArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Blank frame send failed with exit code $LASTEXITCODE"
 }

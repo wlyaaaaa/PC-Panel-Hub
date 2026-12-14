@@ -39,7 +39,6 @@ $arguments = @(
     "-ExecutionPolicy", "Bypass",
     "-File", $script,
     "-Root", $Root,
-    "-Port", $Port,
     "-IntervalMs", [string]$IntervalMs,
     "-SendTimeoutMs", [string]$SendTimeoutMs,
     "-DiffSendTimeoutMs", [string]$DiffSendTimeoutMs,
@@ -47,6 +46,7 @@ $arguments = @(
     "-FullResyncEveryFrames", [string]$FullResyncEveryFrames,
     "-Frames", "0"
 )
+if ($PSBoundParameters.ContainsKey('Port')) { $arguments += @('-Port', $Port) }
 if ($HybridRefresh) {
     $arguments += "-HybridRefresh"
 }

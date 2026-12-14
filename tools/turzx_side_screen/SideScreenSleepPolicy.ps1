@@ -56,10 +56,10 @@ function Start-SideScreenSleepReceiver {
                 $stream.Kill()
                 if (-not $stream.WaitForExit(250)) { throw 'TURZX frame stream did not release COM in time' }
             }
-            Get-TurzxNativeSerialEndpoint -Port $Port | Out-Null
+            $endpoint = Get-TurzxNativeSerialEndpoint -Port $Port
             Assert-TurzxStreamStopped
             if (-not $Receiver.WorkAllowed) { throw 'sleep notification deadline reached' }
-            & (Join-Path $out 'TURZX.SideScreen.Power.exe') --port $Port --brightness 0 `
+            & (Join-Path $out 'TURZX.SideScreen.Power.exe') --port $endpoint.Port --brightness 0 `
                 --rjcp-dll (Join-Path $Root 'RJCP.SerialPortStream.dll')
             if ($LASTEXITCODE -ne 0) { throw "brightness command failed with exit code $LASTEXITCODE" }
         }

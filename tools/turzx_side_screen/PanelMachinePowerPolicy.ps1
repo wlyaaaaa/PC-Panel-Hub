@@ -1,17 +1,23 @@
 function Get-TurzxNativeSerialEndpoint {
-    param([Parameter(Mandatory)][ValidatePattern('^COM[1-9][0-9]*$')][string]$Port)
-    $devices = @(Get-HS2NativePresentDevices -InstancePatterns 'USB\VID_0525&PID_A4A7\*' | Where-Object {
-        $null -ne $_ -and (Get-ItemPropertyValue -LiteralPath (
-            'HKLM:\SYSTEM\CurrentControlSet\Enum\{0}\Device Parameters' -f $_.InstanceId
-        ) -Name PortName -ErrorAction SilentlyContinue) -ieq $Port
-    })
-    if ($devices.Count -ne 1) { throw "Expected one present, healthy TURZX endpoint assigned to $Port. No serial write attempted." }
-    return $devices[0]
+    param([string]$Port)
+    # Only current, started devnodes. Historical instances often retain their COM numbers.
+    $devices = @(Get-HS2NativePresentDevices -InstancePatterns 'USB\VID_0525&PID_A4A7\*' |
+        Where-Object { $null -ne $_ })
+    if ($devices.Count -ne 1) { throw 'Expected one present, healthy TURZX endpoint.' }
+    $instance = $devices[0].InstanceId
+    $actual = Get-ItemPropertyValue -LiteralPath (
+        'HKLM:\SYSTEM\CurrentControlSet\Enum\{0}\Device Parameters' -f $instance
+    ) -Name PortName -ErrorAction Stop
+    if ($actual -notmatch '^COM[1-9][0-9]*$' -or ($Port -and $actual -ine $Port) -or
+        $actual -notin [IO.Ports.SerialPort]::GetPortNames()) {
+        throw "TURZX serial port unavailable or different from pinned port '$Port'."
+    }
+    return [pscustomobject]@{ InstanceId = $instance; Port = $actual }
 }
 
 function Update-TurzxComputerScripts {
     param([string]$Text, [string]$Shell, [string]$Arguments, [string]$Port,
-        [string]$BindingPath, [switch]$Uninstall)
+        [string]$BindingPath, [switch]$Uninstall, [switch]$PinPort)
     foreach ($section in @('Startup', 'Shutdown')) {
         $block = [regex]::Match($Text, "(?ims)^[ \t]*\[$section\][ \t]*(?:\r?\n|\z)(?<body>.*?)(?=^[ \t]*\[|\z)")
         $keys = [regex]'(?im)^[ \t]*(\d+)(CmdLine|Parameters)[ \t]*=([^\r\n]*)\r?\n?'
@@ -29,6 +35,7 @@ function Update-TurzxComputerScripts {
         if (-not $Uninstall) {
             $parameters = if ($section -eq 'Startup') { "$Arguments -Phase Boot -Port $Port" }
                 else { "$Arguments -Phase Shutdown -Port $Port -BindingPath " + '"' + $BindingPath + '"' }
+            if ($PinPort) { $parameters += ' -PinPort' }
             $retained += @{ CmdLine = $Shell; Parameters = $parameters }
         }
         $updatedBody = $keys.Replace($body, '')
@@ -45,7 +52,7 @@ function Update-TurzxComputerScripts {
 }
 
 function Set-TurzxMachinePowerPolicy {
-    param([string]$Root, [string]$Port, [switch]$Uninstall)
+    param([string]$Root, [string]$Port, [switch]$Uninstall, [switch]$PinPort)
     $scriptsDir = Join-Path $env:SystemRoot 'System32\GroupPolicy\Machine\Scripts'
     $payload = Join-Path $scriptsDir 'TURZX.PanelPower'
     $ini = Join-Path $scriptsDir 'scripts.ini'
@@ -66,7 +73,7 @@ function Set-TurzxMachinePowerPolicy {
     $old = ''
     $existed = [IO.File]::Exists($ini)
     if ($existed) { $old = [IO.File]::ReadAllText($ini, [Text.Encoding]::Unicode) }
-    $updated = Update-TurzxComputerScripts $old $shell $action $Port $binding -Uninstall:$Uninstall
+    $updated = Update-TurzxComputerScripts $old $shell $action $Port $binding -Uninstall:$Uninstall -PinPort:$PinPort
     if ($updated -cne $old) {
         if (-not ('TurzxMachineGroupPolicy' -as [type])) {
             Add-Type -TypeDefinition @"

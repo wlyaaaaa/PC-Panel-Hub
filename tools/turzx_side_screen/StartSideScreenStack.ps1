@@ -106,7 +106,6 @@ if (-not $Worker) {
             "-ExecutionPolicy", "Bypass",
             "-File", $watchdog,
             "-Root", $Root,
-            "-Port", $Port,
             "-IntervalMs", [string]$IntervalMs
             "-SendTimeoutMs", [string]$SendTimeoutMs
             "-DiffSendTimeoutMs", [string]$DiffSendTimeoutMs
@@ -118,6 +117,7 @@ if (-not $Worker) {
             "-MaxStreamLogBytes", [string]$MaxStreamLogBytes
             "-LogBackupCount", [string]$LogBackupCount
         )
+    if ($PSBoundParameters.ContainsKey('Port')) { $watchdogArguments += @('-Port', $Port) }
     if ($HybridRefresh) {
         $watchdogArguments += "-HybridRefresh"
     }

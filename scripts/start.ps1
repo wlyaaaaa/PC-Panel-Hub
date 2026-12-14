@@ -69,7 +69,11 @@ if (-not $Direct) {
     if ($null -ne $scheduledTask) {
         $registeredArguments = (($scheduledTask.Actions | ForEach-Object { [string]$_.Arguments }) -join ' ')
         $registeredPort = [regex]::Match($registeredArguments, '(?i)(?:^|\s)-Port\s+"?(COM[1-9][0-9]*)"?(?:\s|$)')
-        if ($registeredPort.Success -and $registeredPort.Groups[1].Value -ine $Port) {
+        if ($PSBoundParameters.ContainsKey('Port') -and -not $registeredPort.Success) {
+            # Never silently recycle the automatic task on a different endpoint.
+            Get-TurzxVerifiedSerialEndpoint -Port $Port | Out-Null
+        }
+        if ($PSBoundParameters.ContainsKey('Port') -and $registeredPort.Success -and $registeredPort.Groups[1].Value -ine $Port) {
             throw "The scheduled task pins a different serial port. Re-run install-startup-admin.ps1 to adopt config.json, or stop the task and use -Direct -Port $Port."
         }
         $effectiveHybridRefresh = Resolve-RequestedSwitchMode `
@@ -115,7 +119,8 @@ if (-not $Direct) {
 
 $directArguments = @(
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $watchdog,
-    "-Root", $Root, "-Port", $Port, "-IntervalMs", [string]$IntervalMs
+    "-Root", $Root, "-IntervalMs", [string]$IntervalMs
 )
+if ($PSBoundParameters.ContainsKey('Port')) { $directArguments += @('-Port', $Port) }
 if ($effectiveHybridRefresh) { $directArguments += "-HybridRefresh" }
 & powershell @directArguments
