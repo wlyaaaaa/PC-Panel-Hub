@@ -186,6 +186,7 @@ _timeaudit_cache_value: dict[str, Any] | None = None
 _timeaudit_cache_expires_at = 0.0
 _timeaudit_cache_lock = threading.Lock()
 _timeaudit_refreshing = False
+_timeaudit_worker = threading.local()
 _weather_cache_value: dict[str, Any] | None = None
 _weather_cache_expires_at = 0.0
 _weather_cache_key: str | None = None
@@ -2279,16 +2280,23 @@ def _start_timeaudit_refresh_locked() -> None:
     if _timeaudit_refreshing:
         return
     _timeaudit_refreshing = True
+    if runner := getattr(_timeaudit_worker, "runner", None):
+        _timeaudit_worker.task = runner.get_loop().create_task(_refresh_timeaudit_async())
+        return
     thread = threading.Thread(target=_refresh_timeaudit_cache, daemon=True)
     thread.start()
 
 
 def _refresh_timeaudit_cache() -> None:
+    asyncio.run(_refresh_timeaudit_async())
+
+
+async def _refresh_timeaudit_async() -> None:
     global _timeaudit_cache_expires_at, _timeaudit_cache_value, _timeaudit_refreshing
 
     snapshot: dict[str, Any]
     try:
-        snapshot = asyncio.run(_read_timeaudit_latest_snapshot_async())
+        snapshot = await _read_timeaudit_latest_snapshot_async()
     except Exception as exc:
         snapshot = {
             "_status": "error",
@@ -2330,16 +2338,23 @@ async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
     if asyncpg is None:
         raise RuntimeError("asyncpg unavailable")
 
-    conn = await asyncpg.connect(
-        TIMEAUDIT_DSN,
-        timeout=TIMEAUDIT_CONNECT_TIMEOUT_SECONDS,
-        command_timeout=TIMEAUDIT_QUERY_TIMEOUT_SECONDS,
-    )
+    reuse = getattr(_timeaudit_worker, "runner", None) is not None
+    conn = getattr(_timeaudit_worker, "conn", None)
+    if conn is None or conn.is_closed():
+        conn = await asyncpg.connect(
+            TIMEAUDIT_DSN,
+            timeout=TIMEAUDIT_CONNECT_TIMEOUT_SECONDS,
+            command_timeout=TIMEAUDIT_QUERY_TIMEOUT_SECONDS,
+        )
+        if reuse:
+            _timeaudit_worker.conn = conn
     try:
         row = await asyncio.wait_for(
             conn.fetchrow(
                 """
                 SELECT h.timestamp,
+                       h.measurement_quality::jsonb -> 'frame_source' -> 'foreground_match' AS frame_match,
+                       h.measurement_quality::jsonb -> 'frame_source' ->> 'exe' AS frame_exe,
                        h.current_fps,
                        h.average_fps,
                        h.one_percent_low_fps,
@@ -2354,14 +2369,17 @@ async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
             ),
             timeout=TIMEAUDIT_QUERY_TIMEOUT_SECONDS,
         )
+    except (Exception, asyncio.CancelledError):
+        if reuse:
+            _timeaudit_worker.conn = None
+            conn.terminate()
+        raise
     finally:
-        try:
-            await asyncio.wait_for(
-                conn.close(),
-                timeout=TIMEAUDIT_CLOSE_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            pass
+        if not reuse:
+            try:
+                await asyncio.wait_for(conn.close(), timeout=TIMEAUDIT_CLOSE_TIMEOUT_SECONDS)
+            except Exception:
+                pass
 
     if not row:
         return {
@@ -2369,6 +2387,13 @@ async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
             "_detail": "TimeAudit 尚无硬件样本",
         }
     result = dict(row)
+    match = result.pop("frame_match", None)
+    exe = (result.pop("frame_exe", None) or "").lower()
+    result["frame_origin"] = (
+        "前台画面" if match == "true" else
+        "归属未知" if match != "false" else
+        "后台壁纸" if exe in {"wallpaper32.exe", "wallpaper64.exe"} else "后台画面"
+    )
     result["_status"] = "ok"
     return result
 
@@ -2390,6 +2415,7 @@ def read_fps_snapshot() -> dict[str, Any]:
         "source": source,
         "capture_status": capture_status or None,
         "capture_detail": capture_detail,
+        "frame_origin": timeaudit.get("frame_origin") or "归属未知",
         "sample_age_seconds": None,
         "detail": _empty_to_none(timeaudit.get("_detail")),
     }
@@ -4005,6 +4031,19 @@ class _MetricSource:
         threading.Thread(target=self._run, args=(read, stop), name=f"turzx-source-{name}", daemon=True).start()
 
     def _run(self, read: Callable[[], Any], stop: threading.Event) -> None:
+        if read is read_fps_snapshot and TIMEAUDIT_DSN:
+            # The existing FPS worker owns both the socket and its event loop.
+            with asyncio.Runner() as runner:
+                _timeaudit_worker.runner = runner
+                try:
+                    self._sample(read, stop, runner)
+                finally:
+                    if conn := getattr(_timeaudit_worker, "conn", None):
+                        conn.terminate()
+        else:
+            self._sample(read, stop)
+
+    def _sample(self, read: Callable[[], Any], stop: threading.Event, runner=None) -> None:
         while not stop.is_set():
             started = time.monotonic()
             try:
@@ -4012,7 +4051,11 @@ class _MetricSource:
             except Exception as exc:
                 value, error = None, f"{type(exc).__name__}: {exc}"
             self.latest = (time.monotonic(), value, error)
-            stop.wait(max(0.0, SNAPSHOT_INTERVAL_SECONDS - (time.monotonic() - started)))
+            delay = max(0.0, SNAPSHOT_INTERVAL_SECONDS - (time.monotonic() - started))
+            if runner is not None:
+                runner.run(asyncio.sleep(delay))
+            else:
+                stop.wait(delay)
 
 
 @dataclass(frozen=True)
