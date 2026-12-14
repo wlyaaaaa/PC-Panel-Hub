@@ -96,8 +96,8 @@ explicit 3-second compatibility fallback and is never selected automatically.
 | Windows state | LIAN LI HS2 curved OLED | TURZX case panel |
 | --- | --- | --- |
 | Active | 健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，复发或未恢复时留给 AI 判断。 | stream running at the configured brightness (`170` by default) |
-| Suspend | offline clock and screen output off in the current controller mode | the owned stream releases COM and command `123` sets brightness to `0` |
-| Shutdown/restart, including Windows Update restart | System shutdown script turns off the offline clock and screen output if the controller is healthy | System shutdown script primes the serial panel, sets brightness to `0`, overwrites the last image with a black command-200 frame and sets brightness to `0` again |
+| Suspend | Windows manages secondary display output. In native mode, the watchdog turns off the clock and screen. | the owned stream releases COM and command `123` sets brightness to `0` |
+| Shutdown/restart, including Windows Update restart | Windows manages secondary display output. In native mode, the shutdown script turns off the clock and screen. | System shutdown script primes the serial panel, sets brightness to `0`, overwrites the last image with a black command-200 frame and sets brightness to `0` again |
 | Boot, before logon | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |
 
 The ordinary-window preservation policies run independently of secondary-mode activation and overlay-process readiness once the display identities are unambiguous. Ordinary windows follow the active physical desktop, falling back to the virtual desktop when the physical display disconnects. The guard corrects stranded windows and saved restore positions without waiting for streaming to stop. Empty snapshots are safe no-ops. Native Bubbles, Emerald Veil backgrounds, physical blackout layers, instrument overlays, Wallpaper Engine and the shell are not ordinary windows and must not be moved or minimized by either VDD return or the HS2 guard. The policies preserve ordinary apps without changing display topology. The existing watchdog loads the shared policy at startup; a deployed policy revision uses one controlled restart through the existing startup entry, not an extra guard or periodic script reloader.
@@ -135,8 +135,10 @@ internal USB header; the magnetic OLED cap is the only hot-swappable part.
 HS2 power-off uses the local L-Connect service on `127.0.0.1:11021`. It confirms
 that the existing USB binding is healthy and that L-Connect reports a single
 controller in the matching mode. The off path keeps that mode and skips devices
-that are unavailable, ambiguous, or unhealthy. It disables the offline clock
-as well as normal display output so the clock cannot light the screen in sleep.
+that are unavailable, ambiguous, or unhealthy. Only native mode supports the
+offline clock and screen commands. In Windows secondary display mode L-Connect
+rejects both commands. The script leaves the display to Windows and records
+that physical power-off cannot be verified.
 
 After an unclean restart, the watchdog keeps `desired active`, `native active`,
 and `secondary verified` as separate states. Native Active uses L-Connect read-back
@@ -177,10 +179,11 @@ Local Computer Group Policy runs the startup and shutdown commands as Local
 System, independent of the signed-in watchdog. The shutdown action uses
 `--brightness 0 --blank` on one exclusive connection. Brightness alone leaves
 the old image in panel memory. Boot and suspend skip the full black frame.
-The boot action and watchdog
-share the watchdog's existing mutex. If the boot action starts first, the
-watchdog waits for it to release the mutex before restoring brightness. If
-Windows has already started the watchdog, the boot action leaves it in control.
+The boot action probes the serial endpoint without holding the watchdog mutex.
+Immediately before writing, it claims the mutex only if new and checks for a
+running stream. A watchdog that started during discovery keeps control. During
+a Local System write the logon watchdog retries access for up to 12 seconds
+without going through the launcher's 30-second crash delay.
 A hard freeze can prevent Windows from running the shutdown action. The next
 boot can hide the stale frame once Windows and the serial driver start.
 

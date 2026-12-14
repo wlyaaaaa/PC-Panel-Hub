@@ -2195,7 +2195,16 @@ $watchdogMutexName = "Global\TURZX.SideScreen.Watchdog"
 $watchdogMutexAcquired = $false
 $watchdogMutex = $null
 try {
-    $watchdogMutex = [Threading.Mutex]::new($false, $watchdogMutexName)
+    # Local System's short boot write can deny a cross-account open. Retry
+    # here instead of exiting into the launcher's 30-second crash backoff.
+    $mutexWait = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $watchdogMutex) {
+        try { $watchdogMutex = [Threading.Mutex]::new($false, $watchdogMutexName) }
+        catch [UnauthorizedAccessException] {
+            if ($mutexWait.ElapsedMilliseconds -ge 12000) { throw }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     try { $watchdogMutexAcquired = $watchdogMutex.WaitOne(12000) }
     catch [Threading.AbandonedMutexException] { $watchdogMutexAcquired = $true }
 }
