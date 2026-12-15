@@ -3,8 +3,9 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
-using System.Drawing.Text;
 using System.Globalization;
+using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace TURZX.SideScreen
 {
@@ -12,30 +13,18 @@ namespace TURZX.SideScreen
     {
         public const int Width = 480;
         public const int Height = 1920;
+        public static bool UseAccent = true;
 
         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
-
-        private static readonly Color BgTop = Hex("#f4faf7");
-        private static readonly Color BgMid = Hex("#edf6f2");
-        private static readonly Color BgBottom = Hex("#e3f2ec");
-        private static readonly Color CardFill = Hex("#ffffff");
-        private static readonly Color CardBorder = Hex("#c9dfd6");
-        private static readonly Color MiniFill = Hex("#f2faf6");
-        private static readonly Color MiniBorder = Hex("#dbeef5");
-        private static readonly Color Dark = Hex("#044e37");
-        private static readonly Color Muted = Hex("#4a7c6c");
-        private static readonly Color Green = Hex("#15803d");
-        private static readonly Color GreenSoft = Hex("#dcfce7");
-        private static readonly Color GreenLine = Hex("#e6fcf4");
-        private static readonly Color CpuBlue = Hex("#0284c7");
-        private static readonly Color CpuBlue2 = Hex("#38bdf8");
-        private static readonly Color GpuPink = Hex("#db2777");
-        private static readonly Color GpuPink2 = Hex("#f472b6");
-        private static readonly Color NetGreen = Hex("#059669");
-        private static readonly Color NetGreen2 = Hex("#34d399");
-        private static readonly Color DiskGreen = Hex("#15803d");
-        private static readonly Color DiskGreen2 = Hex("#52b788");
-        private static readonly Color Indigo = Hex("#818cf8");
+        private static readonly Color Ink = Hex("#0B2939");
+        private static readonly Color Muted = Hex("#3C5864");
+        private static readonly Color Jade = Hex("#106852");
+        private static readonly Color Sea = Hex("#12798C");
+        private static readonly Color Green = Hex("#00A650");
+        private static readonly Color Border = Hex("#CCDDDF");
+        private static readonly Color Divider = Hex("#C1D6D6");
+        private static readonly Color Highlight = Hex("#C9F4DD");
+        private static readonly Color Rule = Hex("#E1EFED");
 
         public static Bitmap Render(Snapshot snapshot)
         {
@@ -44,66 +33,707 @@ namespace TURZX.SideScreen
 
         public static Bitmap Render(Snapshot snapshot, string snapshotStatus)
         {
-            if (snapshot == null)
-            {
-                snapshot = new Snapshot();
-            }
-
+            if (snapshot != null && !String.IsNullOrEmpty(snapshot.Palette))
+                UseAccent = !String.Equals(snapshot.Palette, "A", StringComparison.OrdinalIgnoreCase);
             Bitmap bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
             using (Graphics g = Graphics.FromImage(bitmap))
-            using (FontSet fonts = new FontSet())
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-
-                TimeSnapshot renderTime = CoerceTime(snapshot.Time);
-
-                DrawBackground(g);
-                DrawHeader(g, fonts, snapshot, renderTime, snapshotStatus);
-                DrawHardwareCard(g, fonts, 24, 160, "CPU 处理器", Safe(snapshot.Cpu == null ? null : snapshot.Cpu.Model, "CPU"),
-                    snapshot.Cpu == null ? null : snapshot.Cpu.UsagePercent,
-                    FormatTemperature(snapshot.Cpu == null ? null : snapshot.Cpu.TemperatureCelsius),
-                    FormatWatts(snapshot.Cpu == null ? null : snapshot.Cpu.PowerWatts),
-                    "主频",
-                    FormatGhz(First(snapshot.Cpu == null ? null : snapshot.Cpu.ClockGhz, GhzFromMhz(snapshot.Cpu == null ? null : snapshot.Cpu.ClockMhz))),
-                    "核心电压",
-                    FormatVoltage(snapshot.Cpu == null ? null : snapshot.Cpu.CoreVoltage),
-                    CpuBlue, CpuBlue, CpuBlue2,
-                    snapshot.Cpu == null ? null : snapshot.Cpu.LoadHistoryPercent);
-
-                DrawHardwareCard(g, fonts, 24, 424, "GPU 核心", GpuDisplayName(snapshot.Gpu),
-                    snapshot.Gpu == null ? null : snapshot.Gpu.UsagePercent,
-                    FormatTemperature(First(snapshot.Gpu == null ? null : snapshot.Gpu.TemperatureCelsius, snapshot.Gpu == null ? null : snapshot.Gpu.TemperatureC)),
-                    FormatWatts(snapshot.Gpu == null ? null : snapshot.Gpu.PowerWatts),
-                    "核心频率",
-                    FormatGhz(First(snapshot.Gpu == null ? null : snapshot.Gpu.CoreClockGhz, GhzFromMhz(snapshot.Gpu == null ? null : snapshot.Gpu.CoreClockMhz))),
-                    "电压",
-                    FormatVoltage(snapshot.Gpu == null ? null : snapshot.Gpu.CoreVoltage),
-                    GpuPink, GpuPink, GpuPink2,
-                    snapshot.Gpu == null ? null : snapshot.Gpu.LoadHistoryPercent);
-
-                DrawFps(g, fonts, snapshot.Fps);
-                DrawMemory(g, fonts, snapshot.Memory, snapshot.Gpu);
-                DrawNetwork(g, fonts, snapshot.Network);
-                DrawDisks(g, fonts, snapshot.PhysicalDisks, snapshot.Disks);
-                DrawApps(g, fonts, snapshot.TopProcesses);
-            }
-
+            using (Panel panel = new Panel(g, UseAccent))
+                panel.Draw(snapshot ?? new Snapshot(), snapshotStatus);
             return bitmap;
         }
 
-        private static void DrawBackground(Graphics g)
+        private sealed class Panel : IDisposable
         {
-            using (LinearGradientBrush brush = new LinearGradientBrush(new Rectangle(0, 0, Width, Height), BgTop, BgBottom, LinearGradientMode.Vertical))
+            private readonly Graphics g;
+            private readonly FontFamily latin = new FontFamily("Segoe UI");
+            private readonly FontFamily chinese = new FontFamily("Microsoft YaHei");
+            private readonly StringFormat format = StringFormat.GenericTypographic;
+            private readonly Color number;
+            private readonly Color emphasis;
+
+            public Panel(Graphics graphics, bool useAccent)
             {
-                ColorBlend blend = new ColorBlend();
-                blend.Positions = new float[] { 0f, 0.5f, 1f };
-                blend.Colors = new Color[] { BgTop, BgMid, BgBottom };
-                brush.InterpolationColors = blend;
-                g.FillRectangle(brush, 0, 0, Width, Height);
+                g = graphics;
+                number = useAccent ? Green : Ink;
+                emphasis = useAccent ? Green : Jade;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                format.FormatFlags |= StringFormatFlags.NoWrap;
             }
+
+            public void Dispose()
+            {
+                format.Dispose();
+                chinese.Dispose();
+                latin.Dispose();
+            }
+
+            public void Draw(Snapshot snapshot, string status)
+            {
+                g.Clear(Color.White);
+                CpuSnapshot cpu = snapshot.Cpu ?? new CpuSnapshot();
+                GpuSnapshot gpu = snapshot.Gpu ?? new GpuSnapshot();
+                FpsSnapshot fps = snapshot.Fps ?? new FpsSnapshot();
+                Header(snapshot, fps, status);
+                Hardware(cpu, gpu, false);
+                Hardware(cpu, gpu, true);
+                Line(240, 168, 240, 684, Color.White, 3);
+                Frames(fps);
+                Memory(snapshot.Memory ?? new MemorySnapshot(), gpu);
+                Network(snapshot.Network ?? new NetworkSnapshot());
+                Disks(snapshot.PhysicalDisks, snapshot.Alert);
+                Apps(snapshot.TopProcesses);
+            }
+
+            // Text coordinates are baselines. Keep the character height when fitting a narrow column.
+            private void Text(string text, float x, float y, int size, Color color, float width = 0,
+                              StringAlignment align = StringAlignment.Near)
+            {
+                if (String.IsNullOrEmpty(text)) return;
+                FontFamily family = Regex.IsMatch(text, @"[\u2E80-\u9FFF]") ? chinese : latin;
+                const int bold = (int)FontStyle.Bold;
+                float ascent = size * family.GetCellAscent(FontStyle.Bold) / (float)family.GetEmHeight(FontStyle.Bold);
+                using (GraphicsPath path = new GraphicsPath())
+                using (SolidBrush brush = new SolidBrush(color))
+                {
+                    path.AddString(text, family, bold, size, PointF.Empty, format);
+                    RectangleF bounds = path.GetBounds();
+                    while (width > 0 && bounds.Width > width * 1.32f && text.Length > 3)
+                    {
+                        int keep = Math.Min(text.Length - 2, (int)(text.Length * width * 1.16f / bounds.Width));
+                        text = text.Substring(0, keep).TrimEnd() + "…";
+                        path.Reset();
+                        path.AddString(text, family, bold, size, PointF.Empty, format);
+                        bounds = path.GetBounds();
+                    }
+                    float scale = width > 0 && bounds.Width > width ? width / bounds.Width : 1;
+                    if (align == StringAlignment.Far) x -= bounds.Right * scale;
+                    else if (align == StringAlignment.Center) x -= (bounds.Left + bounds.Width / 2) * scale;
+                    using (Matrix matrix = new Matrix(scale, 0, 0, 1, x, y - ascent))
+                        path.Transform(matrix);
+                    g.FillPath(brush, path);
+                }
+            }
+
+            private void Right(string text, float x, float y, int size, Color color, float width = 0)
+            {
+                Text(text, x, y, size, color, width, StringAlignment.Far);
+            }
+
+            private void Center(string text, float x, float y, int size, Color color, float width = 0)
+            {
+                Text(text, x, y, size, color, width, StringAlignment.Center);
+            }
+
+            private void Fill(float x, float y, float w, float h, Color color)
+            {
+                using (SolidBrush brush = new SolidBrush(color))
+                    g.FillRectangle(brush, x, y, w, h);
+            }
+
+            private void Dot(float x, float y, float radius, Color color)
+            {
+                using (SolidBrush brush = new SolidBrush(color))
+                    g.FillEllipse(brush, x - radius, y - radius, 2 * radius, 2 * radius);
+            }
+
+            private void Line(float x, float y, float endX, float endY, Color color, float width)
+            {
+                using (Pen pen = new Pen(color, width) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    g.DrawLine(pen, x, y, endX, endY);
+            }
+
+            private void Header(Snapshot s, FpsSnapshot fps, string status)
+            {
+                DateTime now = DisplayNow();
+                TimeSnapshot time = ResolveHeaderTime(s.Time as TimeSnapshot, now);
+                string clock = time.Time;
+                Digit(clock[0], 22);
+                Digit(clock[1], 63);
+                Dot(104, 26, 4.7f, Ink);
+                Dot(104, 46, 4.7f, Ink);
+                Digit(clock[3], 121);
+                Digit(clock[4], 162);
+                Dot(205, 31, 4, emphasis);
+                Dot(205, 48, 4, emphasis);
+                Digit(clock[6], 215, true);
+                Digit(clock[7], 246, true);
+                Text(now.ToString("yyyy年M月d日 ", Invariant) + time.Weekday, 18, 87, 19, Muted, 225);
+                Weather(s.Weather ?? new WeatherSnapshot());
+                Fill(18, 96, 444, 1, Border);
+
+                var app = s.ForegroundApp ?? new ForegroundAppSnapshot();
+                Text(fps.IsForegroundGame == true ? "前台游戏" : "前台程序", 19, 119, 17, Jade);
+                Text(Safe(app.Name, Safe(app.ProcessName, "--")), 101, 119, 18, Ink, 251);
+                double? interval = (s.Health == null ? null : s.Health.RefreshIntervalSeconds) ?? time.UpdateIntervalSeconds;
+                Dot(370, 113, 4, Green);
+                Right("刷新 " + Number(interval, "0.#", " 秒"), 460, 119, 17, Muted, 78);
+                Alert(s.Alert, SnapshotWarning(status));
+            }
+
+            private void Alert(AlertSnapshot alert, string transportWarning)
+            {
+                bool normal = transportWarning == null && alert != null && alert.Level == "ok";
+                string message = transportWarning ?? Safe(alert == null ? null : alert.Message, normal ? "系统正常" : "数据暂不可用");
+                Fill(0, 129, Width, 38, normal ? Hex("#E9F6EF") : Highlight);
+                Fill(0, 129, 7, 38, Green);
+                if (normal)
+                {
+                    using (Pen pen = new Pen(Jade, 2.5f)) g.DrawEllipse(pen, 21, 138, 20, 20);
+                    Line(26, 148, 30, 152, Jade, 2.5f);
+                    Line(30, 152, 36, 144, Jade, 2.5f);
+                }
+                else
+                {
+                    using (Pen pen = new Pen(Jade, 2.4f) { LineJoin = LineJoin.Round })
+                        g.DrawPolygon(pen, new[] { new Point(21, 157), new Point(31, 139), new Point(41, 157) });
+                    Line(31, 145, 31, 150, Jade, 2);
+                    Dot(31, 154, 1.2f, Jade);
+                }
+                int? duration = transportWarning != null || alert == null ? null : alert.DurationSeconds;
+                Match metric = Regex.Match(message, @"^(.+?)\s+(\d+(?:\.\d+)?\s*(?:%|°C|ms|W))$");
+                if (metric.Success)
+                {
+                    Text(metric.Groups[1].Value, 54, 155, 19, Ink, 120);
+                    Text(metric.Groups[2].Value, 181, 156, 27, Jade, 129);
+                }
+                else
+                    Text(message, 54, 155, 19, Ink, duration.HasValue ? 256 : 406);
+                if (duration.HasValue)
+                    Right("已持续 " + duration.Value + " 秒", 461, 155, 18, Ink, 144);
+            }
+
+            private void Digit(char digit, float x, bool seconds = false)
+            {
+                float scale = seconds ? 0.8f : 1;
+                using (GraphicsPath path = new GraphicsPath())
+                using (Pen pen = new Pen(seconds ? emphasis : Ink, 8.4f * scale)
+                    { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                {
+                    switch (digit)
+                    {
+                        case '0':
+                            path.AddBezier(0, 13, 0, -4.33f, 26, -4.33f, 26, 13);
+                            path.AddBezier(26, 29, 26, 46.33f, 0, 46.33f, 0, 29);
+                            path.CloseFigure();
+                            break;
+                        case '1':
+                            path.AddLine(4, 8, 15, 0);
+                            path.AddLine(15, 0, 15, 42);
+                            break;
+                        case '2':
+                            path.AddBezier(0, 11, 1, 3, 5, 0, 13, 0);
+                            path.AddBezier(13, 0, 27, 0, 30, 13, 22, 21);
+                            path.AddLine(22, 21, 0, 42);
+                            path.AddLine(0, 42, 26, 42);
+                            break;
+                        case '3':
+                            path.AddBezier(1, 8, 4, -4, 25, -3, 25, 10);
+                            path.AddBezier(25, 10, 25, 18, 19, 20, 11, 20);
+                            path.AddBezier(11, 20, 21, 20, 26, 23, 26, 31);
+                            path.AddBezier(26, 31, 26, 44, 4, 47, 0, 34);
+                            break;
+                        case '4':
+                            path.AddLine(20, 42, 20, 0);
+                            path.AddLine(20, 0, -1, 29);
+                            path.AddLine(-1, 29, 27, 29);
+                            break;
+                        case '5':
+                            path.AddLine(24, 0, 3, 0);
+                            path.AddLine(3, 0, 1, 19);
+                            path.AddBezier(1, 19, 10, 13, 26, 13, 26, 29);
+                            path.AddBezier(26, 29, 26, 45, 5, 46, 0, 35);
+                            break;
+                        case '6':
+                        case '9':
+                            path.AddBezier(25, 8, 22, -4, 0, -4, 0, 14);
+                            path.AddBezier(0, 29, 0, 47, 26, 47, 26, 29);
+                            path.AddBezier(26, 29, 26, 11, 0, 12, 0, 29);
+                            if (digit == '9')
+                                using (Matrix flip = new Matrix(-1, 0, 0, -1, 26, 42)) path.Transform(flip);
+                            break;
+                        case '7':
+                            path.AddLine(0, 0, 27, 0);
+                            path.AddLine(27, 0, 9, 42);
+                            break;
+                        case '8':
+                            path.AddBezier(13, 20, -2, 20, -3, 0, 13, 0);
+                            path.AddBezier(13, 0, 29, 0, 28, 20, 13, 20);
+                            path.AddBezier(13, 20, -4, 20, -4, 42, 13, 42);
+                            path.AddBezier(13, 42, 30, 42, 30, 20, 13, 20);
+                            break;
+                    }
+                    using (Matrix matrix = new Matrix(scale, 0, 0, scale, x, 57 - 42 * scale))
+                        path.Transform(matrix);
+                    g.DrawPath(pen, path);
+                }
+            }
+
+            private void Weather(WeatherSnapshot weather)
+            {
+                string condition = Safe(weather.Condition, weather.Summary);
+                if (condition == "unknown") condition = null;
+                double? temperature = weather.TemperatureCelsius ?? weather.TemperatureC;
+                string temp = temperature.HasValue ? Number(temperature, "0", "°") :
+                              Safe(weather.TemperatureText, "--").Replace("°C", "°");
+                if (temp.StartsWith("-", StringComparison.Ordinal) && temp != "--") temp = "−" + temp.Substring(1);
+                if (String.IsNullOrWhiteSpace(condition) && temp == "--")
+                    Right("天气暂无数据", 463, 53, 25, Muted, 181);
+                else
+                {
+                    if (!String.IsNullOrWhiteSpace(condition)) WeatherIcon(condition);
+                    Right(temp + " " + Safe(condition, "--"), 463, 53, 31, Ink, 132);
+                }
+                Right((weather.Status == "stale" ? "旧 " : "") + WeatherDetailLine(weather), 462, 87, 18, Muted, 208);
+            }
+
+            private void WeatherIcon(string condition)
+            {
+                bool rain = condition.Contains("雨");
+                bool snow = condition.Contains("雪");
+                if (condition.Contains("晴") || condition.Contains("云"))
+                {
+                    Dot(303, 31, 13, Hex("#FFDA84"));
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        double angle = i * Math.PI / 4;
+                        float dx = (float)Math.Cos(angle), dy = (float)Math.Sin(angle);
+                        Line(303 + 18 * dx, 31 + 18 * dy, 303 + 21 * dx, 31 + 21 * dy, Hex("#CA9131"), 2.5f);
+                    }
+                }
+                if (condition == "晴") return;
+                int offset = rain || snow ? -11 : 0;
+                using (GraphicsPath cloud = new GraphicsPath())
+                using (SolidBrush brush = new SolidBrush(Hex("#E4F5FB")))
+                using (Pen pen = new Pen(Sea, 2.7f) { LineJoin = LineJoin.Round })
+                {
+                    cloud.AddBezier(291, 56 + offset, 278, 56 + offset, 279, 36 + offset, 292, 36 + offset);
+                    cloud.AddBezier(292, 36 + offset, 297, 22 + offset, 316, 24 + offset, 319, 39 + offset);
+                    cloud.AddBezier(319, 39 + offset, 328, 38 + offset, 329, 55 + offset, 321, 56 + offset);
+                    cloud.CloseFigure();
+                    g.FillPath(brush, cloud);
+                    g.DrawPath(pen, cloud);
+                }
+                for (int i = 294; i <= 318; i += 12)
+                    if (snow) Dot(i, 53, 2.6f, Sea);
+                    else if (rain) Line(i, 51, i - 3, 57, Sea, 2.7f);
+            }
+
+            private void Hardware(CpuSnapshot cpu, GpuSnapshot gpu, bool graphics)
+            {
+                int x = graphics ? 240 : 0;
+                Color color = graphics ? Jade : Sea;
+                string[] stale = graphics ? gpu.StaleFields : cpu.StaleFields;
+                string model = graphics ? Safe(gpu.Model, Safe(gpu.Name, "--")) : Safe(cpu.Model, "--");
+                string detail;
+                if (graphics)
+                {
+                    Match vendor = Regex.Match(model, @"^(NVIDIA|AMD|Intel)\s+", RegexOptions.IgnoreCase);
+                    detail = vendor.Groups[1].Value;
+                    model = model.Substring(vendor.Length);
+                }
+                else
+                {
+                    Match suffix = Regex.Match(model, @"\s+(\d+)-Core Processor\s*$", RegexOptions.IgnoreCase);
+                    string count = cpu.PhysicalCount.HasValue ? cpu.PhysicalCount.ToString() : suffix.Groups[1].Value;
+                    detail = (count.Length > 0 ? count + " 核 " : "") + Number(cpu.LogicalCount, "0", " 线程");
+                    if (suffix.Success) model = model.Substring(0, suffix.Index);
+                }
+
+                Rectangle rect = new Rectangle(x, 167, 240, 518);
+                using (LinearGradientBrush bg = new LinearGradientBrush(rect,
+                    graphics ? Hex("#DAF5E7") : Hex("#DAF0FC"), graphics ? Hex("#F2FBF7") : Hex("#F4FAFC"),
+                    LinearGradientMode.Vertical)) g.FillRectangle(bg, rect);
+                Text(graphics ? "GPU" : "CPU", x + 15, 201, 30, Ink, 57);
+                Right(detail, x + 224, 200, 17, color, 142);
+                Text(model, x + 15, 226, 18, Ink, 209);
+
+                double? usage = graphics ? gpu.UsagePercent : cpu.UsagePercent;
+                Dial(x + 120, usage, color, Old(stale, "usage_percent"));
+                double?[] load = graphics ? gpu.UsageHistoryPercent : cpu.UsageHistoryPercent;
+                double[] legacy = graphics ? gpu.LoadHistoryPercent : cpu.LoadHistoryPercent;
+                if (load == null && legacy != null)
+                    load = Array.ConvertAll(legacy, v => (double?)v);
+                Chart(load, x + 17, 446, 205, 50, 100, color, true);
+
+                double? temp = graphics ? gpu.TemperatureCelsius ?? gpu.TemperatureC : cpu.TemperatureCelsius;
+                Text("温度" + Old(stale, "temperature_celsius"), x + 16, 488, 21, Muted, 73);
+                Right(Number(temp, "0", "°C"), x + 223, 491, 44, Ink, 129);
+                double?[] temperatures = graphics ? gpu.TemperatureHistoryCelsius : cpu.TemperatureHistoryCelsius;
+                if (temperatures != null)
+                {
+                    // A 1°C change would be less than half a pixel on a fixed 0-100 scale.
+                    double high = 5 * Math.Ceiling(((temperatures.Max() ?? 0) + 3) / 5);
+                    double low = Math.Min(high - 20, 5 * Math.Floor(((temperatures.Min() ?? 0) - 3) / 5));
+                    Chart(temperatures, x + 17, 547, 205, 41, high, color, true, low);
+                }
+
+                double? watts = graphics ? gpu.PowerWatts : cpu.PowerWatts;
+                double? ghz = graphics ? gpu.CoreClockGhz ?? gpu.CoreClockMhz / 1000 : cpu.ClockGhz ?? cpu.ClockMhz / 1000;
+                double? volts = graphics ? gpu.CoreVoltage : cpu.CoreVoltage;
+                HardwareReading(x, 585, "功耗" + Old(stale, "power_watts"), Number(watts, "0", " W"));
+                HardwareReading(x, 627, "主频" + Old(stale, graphics ? "core_clock_ghz" : "clock_ghz"), Number(ghz, "0.00", " GHz"));
+                HardwareReading(x, 669, "电压" + Old(stale, "core_voltage"), Number(volts, "0.00", " V"));
+                Line(x + 16, 597, x + 224, 597, Divider, 1.5f);
+                Line(x + 16, 639, x + 224, 639, Divider, 1.5f);
+            }
+
+            private void HardwareReading(int x, int y, string label, string value)
+            {
+                Text(label, x + 16, y, 19, Muted, 75);
+                Right(value, x + 222, y, 26, Ink, 127);
+            }
+
+            private static PointF Polar(float cx, float radius, double angle)
+            {
+                double radians = angle * Math.PI / 180;
+                return new PointF(cx + radius * (float)Math.Cos(radians), 349 + radius * (float)Math.Sin(radians));
+            }
+
+            private void Dial(int cx, double? percent, Color color, string stale)
+            {
+                const float start = 160, sweep = 220;
+                using (GraphicsPath face = new GraphicsPath())
+                {
+                    face.AddArc(cx - 101, 248, 202, 202, start, sweep);
+                    face.AddLine(Polar(cx, 91, start + sweep), Polar(cx, 91, start));
+                    face.CloseFigure();
+                    g.FillPath(Brushes.White, face);
+                }
+                using (Pen track = new Pen(Hex("#B9D3D5"), 12))
+                    g.DrawArc(track, cx - 102, 247, 204, 204, start, sweep);
+                using (Pen major = new Pen(Ink, 3))
+                using (Pen minor = new Pen(color, 1.6f))
+                    for (int i = 0; i <= 50; ++i)
+                    {
+                        bool mark = i % 5 == 0;
+                        float angle = start + sweep * i / 50;
+                        g.DrawLine(mark ? major : minor, Polar(cx, mark ? 80 : 86, angle), Polar(cx, 91, angle));
+                    }
+                Center("负载" + stale, cx, 309, 19, Muted);
+                if (!percent.HasValue)
+                {
+                    Center("--", cx, 377, 86, Muted);
+                    return;
+                }
+                float amount = (float)Math.Max(0, Math.Min(100, percent.Value));
+                float filled = sweep * amount / 100;
+                if (filled > 0)
+                    using (Pen arc = new Pen(Green, 12))
+                        g.DrawArc(arc, cx - 102, 247, 204, 204, start, filled);
+                PointF end = Polar(cx, 102, start + filled);
+                Dot(end.X, end.Y, 8.85f, Color.White);
+                Dot(end.X, end.Y, 6.35f, Ink);
+                string value = Number(amount);
+                Center(value, cx - 13, 377, 86, number, value.Length == 3 ? 118 : 88);
+                Text("%", cx + (value.Length == 3 ? 51 : value.Length == 2 ? 37 : 16), 373, 28, number);
+            }
+
+            // New samples are aligned at the right edge. A missing observation breaks the line and area.
+            private void Chart(double?[] samples, int x, int bottom, int width, int height, double maximum,
+                               Color stroke, bool hardware = false, double minimum = 0)
+            {
+                if (samples == null || maximum <= minimum) return;
+                int first = Math.Max(0, samples.Length - 60);
+                int latest = Array.FindLastIndex(samples, sample => sample.HasValue);
+                if (latest < first) return;
+                var segment = new List<PointF>();
+                Color top = hardware ? (stroke == Sea ? Hex("#A2DCE9") : Hex("#A2E3C8")) : Color.FromArgb(78, stroke);
+                Color baseColor = hardware ? (stroke == Sea ? Hex("#E7F6FA") : Hex("#E0F8EC")) : Color.FromArgb(8, stroke);
+                using (var brush = new LinearGradientBrush(new Rectangle(x, bottom - height, width, height),
+                                                            top, baseColor, LinearGradientMode.Vertical))
+                using (var line = new Pen(stroke, width < 100 ? 2.4f : 2.6f)
+                       { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    for (int i = first; i <= latest; ++i)
+                    {
+                        if (samples[i].HasValue)
+                        {
+                            float fraction = (float)Math.Max(0, Math.Min(1, (samples[i].Value - minimum) / (maximum - minimum)));
+                            float position = 1 - (samples.Length - 1 - i) / 59f;
+                            segment.Add(new PointF(x + width * position, bottom - fraction * height));
+                            if (i < latest) continue;
+                        }
+                        if (segment.Count == 0) continue;
+                        PointF last = segment[segment.Count - 1];
+                        if (segment.Count > 1)
+                        {
+                            PointF[] points = segment.ToArray();
+                            segment.Add(new PointF(last.X, bottom));
+                            segment.Add(new PointF(points[0].X, bottom));
+                            g.FillPolygon(brush, segment.ToArray());
+                            g.DrawLines(line, points);
+                        }
+                        else Dot(last.X, last.Y, 1.6f, stroke);
+                        if (i == latest)
+                        {
+                            if (hardware) Dot(last.X, last.Y, 5.4f, Color.White);
+                            Dot(last.X, last.Y, hardware ? 3.6f : width < 100 ? 3 : 3.6f, stroke);
+                        }
+                        segment.Clear();
+                    }
+            }
+
+            private void Frames(FpsSnapshot fps)
+            {
+                string status = FpsStatus(fps);
+                Fill(0, 847, Width, 4, Rule);
+                if (status != "active")
+                {
+                    string title = FpsStatusTitle(status);
+                    if (status == "error" && String.IsNullOrEmpty(fps.CaptureStatus)) title = "帧数据读取失败";
+                    if (status == "error" && fps.CaptureStatus == "source_unavailable") title = "显卡检测源不可用";
+                    Text("--", 18, 759, 91, Muted);
+                    Text("FPS", 124, 758, 23, Jade);
+                    Right(title, 462, 748, 29, Ink, 265);
+                    Text(FpsStatusDetail(fps, status), 18, 805, 20, Muted, 444);
+                    return;
+                }
+
+                string origin = Safe(fps.FrameOrigin, "归属未知").Replace("前台画面", "前台").Replace("后台画面", "后台");
+                string current = Number(fps.Current);
+                if (current.Length > 3)
+                    Center(current, 84, 760, 72, emphasis, 137);
+                else
+                    Center(current, 84, 760, 91, emphasis, 133);
+                Center(origin, 179, 726, origin.Length > 2 ? 14 : 18, Muted, 54);
+                Center("FPS", 179, 758, 23, Jade);
+                Center("平均", 244, 720, 18, Muted);
+                Center(Number(fps.Average), 244, 759, 34, Ink, 68);
+                Center("1% 低帧", 321, 720, 18, Muted);
+                Center(Number(fps.Low1Percent), 321, 759, 34, Ink, 69);
+                Center("帧时间", 415, 720, 18, Muted);
+                string frameTime = FormatFrameTimeCompact(fps.FrameTimeMs);
+                if (frameTime.EndsWith("ms", StringComparison.Ordinal))
+                {
+                    Center(frameTime.Substring(0, frameTime.Length - 2), 394, 759, 34, Ink, 62);
+                    Text("ms", 429, 758, 20, Ink);
+                }
+                else Center(frameTime, 415, 759, 34, Ink, 96);
+                Text("帧时间 · 近 60 秒", 18, 790, 17, Muted);
+                Right("最高 " + Number(fps.MaxFrameTimeMs, "0.#", " ms"), 462, 790, 17, Muted, 215);
+                for (int i = 1; i <= 4; ++i)
+                    Fill(19 + 88 * i, 798, 1, 37, Hex("#E6EFEA"));
+                Fill(19, 816, 440, 1, Hex("#E6EFEA"));
+                Fill(19, 835, 440, 1, Border);
+                Chart(fps.FrameTimeHistoryMs, 19, 835, 440, 35, fps.MaxFrameTimeMs ?? 0, Green);
+            }
+
+            private void Memory(MemorySnapshot memory, GpuSnapshot gpu)
+            {
+                double? used = memory.RamUsedGb ?? memory.UsedGb;
+                double? total = memory.RamTotalGb ?? memory.TotalGb;
+                double? ram = memory.RamUsagePercent ?? memory.UsedPercent ?? PercentFromValues(used, total);
+                double? vram = memory.VramUsagePercent ??
+                    PercentFromValues(memory.VramUsedGb ?? gpu.VramUsedGb, memory.VramTotalGb ?? gpu.VramTotalGb);
+                double? clock = gpu.MemoryClockGhz ?? gpu.MemoryClockMhz / 1000;
+                Text("内存 RAM" + Old(memory.StaleFields, "used_percent"), 18, 895, 21, Ink, 129);
+                Text(Number(ram, "0", "%"), 154, 895, 39, emphasis, 117);
+                Right(Number(used, "0.0") + " / " + Number(total, "0.0") + " GB", 462, 894, 22, Muted, 180);
+                Bar(907, ram, Green);
+                Text("显存 VRAM" + Old(memory.StaleFields, "vram_usage_percent"), 18, 968, 21, Ink, 129);
+                Text(Number(vram, "0", "%"), 154, 968, 39, emphasis, 117);
+                Right("显存频率" + Old(gpu.StaleFields, "memory_clock_ghz") + " " + Number(clock, "0.##", " GHz"),
+                      462, 967, 20, Muted, 183);
+                Bar(980, vram, emphasis);
+
+                Text("主板" + Old(memory.StaleFields, "motherboard_temperature_celsius"), 18, 1036, 20, Muted, 56);
+                Right(Number(memory.MotherboardTemperatureCelsius, "0", "°C"), 133, 1037, 23, Ink, 55);
+                double[] dimm = memory.ModuleTemperaturesCelsius;
+                string old = Old(memory.StaleFields, "module_temperatures_celsius");
+                Text("DIMM A" + old, 155, 1036, 19, Muted, 82);
+                Right(Number(ArrayValue(dimm, 0), "0", "°C"), 296, 1037, 23, Ink, 55);
+                Text("DIMM B" + old, 319, 1036, 19, Muted, 83);
+                Right(Number(ArrayValue(dimm, 1), "0", "°C"), 462, 1037, 23, Ink, 56);
+                Fill(0, 1056, Width, 4, Rule);
+            }
+
+            private void Bar(int y, double? percent, Color color)
+            {
+                Line(24.5f, y + 6.5f, 455.5f, y + 6.5f, Hex("#DCEDE6"), 13);
+                if (!(percent > 0)) return;
+                float width = (float)Math.Min(100, percent.Value) * 4.44f;
+                if (width <= 13)
+                    Dot(18 + width / 2, y + 6.5f, width / 2, color);
+                else
+                    Line(24.5f, y + 6.5f, 18 + width - 6.5f, y + 6.5f, color, 13);
+            }
+
+            private void Network(NetworkSnapshot network)
+            {
+                Speed(0, network.DownloadBytesPerSecond ?? network.RxBytesPerSecond, Jade, true);
+                Speed(240, network.UploadBytesPerSecond ?? network.TxBytesPerSecond, Sea, false);
+                Line(240, 1075, 240, 1150, Divider, 1.5f);
+                string old = network.LatencyStatus == "stale" ? " (旧)" : "";
+                Text("延迟" + old, 18, 1181, 18, Muted);
+                Text(Number(network.PingMs, "0.#", " ms"), 18, 1212, 23, Ink, 102);
+                Text("抖动" + old, 130, 1181, 18, Muted);
+                Text(Number(network.JitterMs, "0.#", " ms"), 130, 1212, 23, Ink, 117);
+                Text("丢包" + old, 257, 1181, 18, Muted);
+                Text(Number(network.PacketLossPercent, "0.#", "%"), 257, 1212, 23, Ink, 96);
+                Text("DPC 占用", 361, 1181, 18, Muted);
+                Text(Number(network.DpcPercent, "0.0", "%"), 361, 1212, 23, Ink, 100);
+            }
+
+            private void Speed(int x, double? rate, Color color, bool download)
+            {
+                int tip = download ? 1096 : 1074, other = download ? 1086 : 1084;
+                Line(x + 29, 1074, x + 29, 1096, color, 3.5f);
+                Line(x + 20, other, x + 29, tip, color, 3.5f);
+                Line(x + 38, other, x + 29, tip, color, 3.5f);
+                Text(download ? "下载" : "上传", x + 51, 1093, 21, color);
+                string[] parts = Rate(rate, false).Split(' ');
+                Text(parts[0], x + 15, 1148, 54, number, 131);
+                if (parts.Length == 2) Right(parts[1], x + 224, 1146, 27, color);
+            }
+
+            private void Disks(PhysicalDiskSnapshot[] disks, AlertSnapshot alert)
+            {
+                Fill(0, 1232, Width, 40, Hex("#E3EFF3"));
+                Text("物理磁盘", 18, 1259, 21, Ink);
+                Right("活动率 · 近 60 秒", 462, 1259, 17, Muted);
+                // A logical volume list cannot identify a multi-volume disk or preserve the physical disk filter.
+                if (disks == null || disks.Length == 0)
+                {
+                    Center("无物理磁盘数据", 240, 1490, 23, Muted);
+                    return;
+                }
+                for (int i = 0; i < Math.Min(4, disks.Length); ++i)
+                {
+                    PhysicalDiskSnapshot disk = disks[i] ?? new PhysicalDiskSnapshot();
+                    bool highlight = alert != null && !String.IsNullOrEmpty(alert.DiskId) && alert.DiskId == disk.DeviceId;
+                    int y = 1272 + i * 108;
+                    if (highlight)
+                    {
+                        Fill(0, y, Width, 108, Hex("#E9F6EF"));
+                        Fill(0, y, 6, 108, Green);
+                    }
+                    using (GraphicsPath path = new GraphicsPath())
+                    using (SolidBrush brush = new SolidBrush(highlight ? Highlight : Hex("#E2EFF4")))
+                    {
+                        path.AddArc(18, y + 11, 8, 8, 180, 90);
+                        path.AddArc(65, y + 11, 8, 8, 270, 90);
+                        path.AddArc(65, y + 29, 8, 8, 0, 90);
+                        path.AddArc(18, y + 29, 8, 8, 90, 90);
+                        path.CloseFigure();
+                        g.FillPath(brush, path);
+                    }
+                    Center(PhysicalDiskVolumes(disk), 45, y + 30, 19, highlight ? Jade : Ink, 52);
+                    Text(PhysicalDiskDisplayName(disk), 84, y + 31, 19, Ink, 288);
+                    Right(Number(disk.TemperatureCelsius, "0", "°C") + Old(disk.StaleFields, "temperature_celsius"),
+                          461, y + 31, 20, Ink, 82);
+                    Text(PhysicalDiskIdentity(disk), 18, y + 58, 17, Muted, 119);
+                    Right(Capacity(disk.CapacityGb ?? disk.TotalGb), 210, y + 58, 17, Muted, 69);
+                    Text("已用 " + Number(disk.UsedPercent, "0", "%"), 240, y + 58, 17, Muted, 105);
+                    Right("余 " + Capacity(disk.FreeGb), 461, y + 58, 17, Muted, 109);
+                    Text("读", 18, y + 90, 17, Muted);
+                    Text(FormatDiskRateCompact(disk.ReadBytesPerSecond), 43, y + 90, 19, Ink, 102);
+                    Text("写", 151, y + 90, 17, Muted);
+                    Text(FormatDiskRateCompact(disk.WriteBytesPerSecond), 176, y + 90, 19, Ink, 97);
+                    Fill(282, y + 92, 99, 1, Border);
+                    Chart(disk.ActivityHistoryPercent, 282, y + 92, 99, 21, 100, highlight ? Green : Jade);
+                    Text(Old(disk.StaleFields, "activity_percent"), 384, y + 92, 16, Muted);
+                    Right(Number(disk.ActivityPercent, "0", "%"), 462, y + 92, 24, highlight ? Jade : Ink, 55);
+                    if (i < 3) Fill(18, y + 108, 444, 1, Border);
+                }
+            }
+
+            private void Apps(ProcessSnapshot[] processes)
+            {
+                Fill(0, 1704, Width, 5, Hex("#EFF5F7"));
+                Fill(0, 1709, Width, 48, Hex("#DEF5E9"));
+                Text("应用综合排行", 18, 1741, 21, Jade);
+                Right("CPU", 280, 1741, 20, Sea);
+                Right("GPU", 361, 1741, 20, Jade);
+                Right("内存", 462, 1741, 20, Muted);
+                for (int i = 0; i < 3; ++i)
+                {
+                    var process = (processes != null && i < processes.Length ? processes[i] : null) ?? new ProcessSnapshot();
+                    int y = 1791 + i * 53;
+                    ProcessName(Safe(process.Name, "--"), y);
+                    Right(Number(process.CpuPercent, "0", "%"), 280, y, 23, Sea, 61);
+                    Right(Number(process.GpuPercent, "0", "%"), 361, y, 23, Jade, 65);
+                    double? gb = process.MemoryGb ?? process.MemoryMb / 1024;
+                    Right(gb < 1 ? Number(process.MemoryMb ?? gb * 1024, "0", " MB") : Number(gb, "0.#", " GB"),
+                          462, y, 22, Ink, 91);
+                    if (i < 2) Line(18, y + 18, 462, y + 18, Hex("#C4DADA"), 1.4f);
+                }
+            }
+
+            private void ProcessName(string name, int y)
+            {
+                using (var font = new Font(latin, 22, FontStyle.Bold, GraphicsUnit.Pixel))
+                    if (g.MeasureString(name, font, 2000, format).Width <= 228)
+                    {
+                        Text(name, 18, y, 22, Ink, 192);
+                        return;
+                    }
+                int middle = name.Length / 2, split = middle;
+                int best = Math.Min(6, middle);
+                for (int i = 1; i < name.Length; ++i)
+                    if ("-_ .".IndexOf(name[i - 1]) >= 0 && Math.Abs(i - middle) < best)
+                    {
+                        best = Math.Abs(i - middle);
+                        split = i;
+                    }
+                Text(name.Substring(0, split), 18, y - 12, 17, Ink, 192);
+                Text(name.Substring(split), 18, y + 9, 17, Ink, 192);
+            }
+        }
+
+        private static string WeatherDetailLine(WeatherSnapshot weather)
+        {
+            return "AQI " + Number(weather.Aqi) + " 湿度 " + Number(weather.HumidityPercent, "0", "%");
+        }
+
+        private static string PhysicalDiskIdentity(PhysicalDiskSnapshot disk)
+        {
+            string media = Safe(disk.MediaType, "").Trim();
+            if (media.Equals("Unspecified", StringComparison.OrdinalIgnoreCase) ||
+                media.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
+                media = "";
+            return Safe((Safe(disk.BusType, "") + " " + media).Trim(), "--");
+        }
+
+        private static string PhysicalDiskVolumes(PhysicalDiskSnapshot disk)
+        {
+            string[] drives = disk.VolumeDrives != null && disk.VolumeDrives.Length > 0 ? disk.VolumeDrives : disk.Volumes;
+            if (drives == null || drives.Length == 0) return "--";
+            return String.Join(" ", Array.ConvertAll(drives, d => Safe(d, "--").Trim().TrimEnd('\\')));
+        }
+
+        private static string Capacity(double? gb)
+        {
+            return gb >= 1024 ? Number(gb / 1024, "0.0", " T") : Number(gb, gb >= 100 ? "0" : "0.#", " G");
+        }
+
+        private static string Rate(double? bytes, bool compact)
+        {
+            if (!bytes.HasValue) return "--";
+            double value = Math.Max(0, bytes.Value);
+            string[] units = { " B/s", " KB/s", " MB/s", " GB/s" };
+            int index = 0;
+            while (value >= 1024 && index < units.Length - 1)
+            {
+                value /= 1024;
+                ++index;
+            }
+            return Number(value, index < 2 || (compact && value >= 10) ? "0" : "0.#", units[index]);
+        }
+
+        private static string FormatDiskRateCompact(double? bytes)
+        {
+            return Rate(bytes, true);
+        }
+
+        private static string Old(string[] fields, string name)
+        {
+            return fields != null && Array.IndexOf(fields, name) >= 0 ? " 旧" : "";
+        }
+
+        private static string Number(double? value, string pattern = "0", string suffix = "")
+        {
+            if (!value.HasValue || Double.IsNaN(value.Value) || Double.IsInfinity(value.Value)) return "--";
+            return value.Value.ToString(pattern, Invariant) + suffix;
         }
 
         internal static string SnapshotWarning(string snapshotStatus)
@@ -113,638 +743,6 @@ namespace TURZX.SideScreen
             if (snapshotStatus != null && snapshotStatus.StartsWith("empty:", StringComparison.Ordinal))
                 return "数据暂不可用";
             return null;
-        }
-
-        private static void DrawHeader(Graphics g, FontSet fonts, Snapshot snapshot, TimeSnapshot time, string snapshotStatus)
-        {
-            const float x = 24;
-            const float y = 16;
-            DrawCard(g, x, y, 432, 130, Color.Transparent);
-
-            WeatherSnapshot weather = snapshot.Weather;
-            AlertSnapshot alert = snapshot.Alert;
-            ForegroundAppSnapshot app = snapshot.ForegroundApp;
-
-            DateTime now = DisplayNow();
-            TimeSnapshot headerTime = ResolveHeaderTime(time, now);
-            string date = headerTime.Date;
-            string weekday = headerTime.Weekday;
-            string clock = headerTime.Time;
-            string weatherLine = FormatWeather(weather);
-            string environmentLine = WeatherDetailLine(weather);
-            string update = FormatSeconds(First(snapshot.Health == null ? null : snapshot.Health.RefreshIntervalSeconds, headerTime.UpdateIntervalSeconds));
-            List<string> stripParts = new List<string>();
-            stripParts.Add(Safe(alert == null ? null : alert.Message, "系统正常"));
-            string foreground = ForegroundName(app);
-            if (foreground != "--")
-            {
-                stripParts.Add("前台 " + foreground);
-            }
-            if (update != "--")
-            {
-                stripParts.Add("更新 " + update);
-            }
-            string warning = SnapshotWarning(snapshotStatus);
-            if (warning == null && alert != null && alert.Level == "warn")
-                warning = Safe(alert.Message, "数据暂不可用");
-            string strip = warning ?? String.Join("  ·  ", stripParts.ToArray());
-
-            DrawText(g, clock, fonts.Mono42Bold, Dark, x + 12, y + 18);
-            DrawText(g, date + " " + weekday, fonts.Sans14Bold, Muted, x + 14, y + 72);
-            DrawRightText(g, weatherLine, fonts.Sans15Bold, Dark, x + 180, y + 28, 228, 24);
-            DrawRightText(g, environmentLine, fonts.Sans12Bold, Muted, x + 188, y + 58, 220, 18);
-
-            DrawLine(g, x + 24, y + 102, x + 408, y + 102, GreenLine, 1.2f);
-            FillRoundRect(g, x + 24, y + 103, 384, 20, 4, warning == null ? GreenSoft : Hex("#fef3c7"));
-            DrawCenteredText(g, FitText(g, strip, fonts.Sans12Bold, 366), fonts.Sans12Bold, Hex(warning == null ? "#116631" : "#92400e"), x + 24, y + 106, 384, 16);
-        }
-
-        private static void DrawHardwareCard(Graphics g, FontSet fonts, float x, float y, string title, string model,
-            double? usagePercent, string temperature, string power, string clockLabel, string clockValue,
-            string voltageLabel, string voltageValue, Color accent, Color gradientStart, Color gradientEnd, double[] history)
-        {
-            double usageValue = Value(usagePercent);
-            DrawCard(g, x, y, 432, 250, accent);
-            DrawText(g, title, fonts.Title, Green, x + 24, y + 22);
-            DrawText(g, FitText(g, model, fonts.Sans14Bold, 360), fonts.Sans14Bold, Dark, x + 24, y + 43);
-
-            string usageText = FormatWholeOptional(usagePercent);
-            Font usageFont = MeasureWidth(g, usageText, fonts.Mono78Bold) <= 136 ? fonts.Mono78Bold : fonts.Mono68Bold;
-            DrawText(g, usageText, usageFont, accent, x + 24, y + 66);
-            float usageWidth = MeasureWidth(g, usageText, usageFont);
-            if (usagePercent.HasValue)
-            {
-                DrawText(g, "%", fonts.Sans24Bold, accent, x + 24 + usageWidth + 6, y + 78);
-            }
-            DrawText(g, title.StartsWith("CPU", StringComparison.OrdinalIgnoreCase) ? "CPU 使用率" : "GPU 使用率", fonts.Sans12Bold, Muted, x + 24, y + 146);
-
-            DrawMiniPanel(g, fonts, x + 186, y + 74, 104, 46, "温度", temperature, Dark);
-            DrawMiniPanel(g, fonts, x + 296, y + 74, 112, 46, "功耗", power, Dark);
-            DrawMiniPanel(g, fonts, x + 186, y + 126, 104, 46, clockLabel, clockValue, Dark);
-            DrawMiniPanel(g, fonts, x + 296, y + 126, 112, 46, voltageLabel, voltageValue, Dark);
-
-            DrawText(g, "负载历史 / 实时采样", fonts.Sans12Bold, Muted, x + 24, y + 181);
-            DrawHistory(g, x + 24, y + 198, 384, 38, usageValue, history, accent);
-        }
-
-        private static void DrawFps(Graphics g, FontSet fonts, FpsSnapshot fps)
-        {
-            const float x = 24;
-            const float y = 688;
-            DrawCard(g, x, y, 432, 130, NetGreen);
-            DrawText(g, "FPS / 帧率", fonts.Title, Green, x + 24, y + 18);
-
-            string status = FpsStatus(fps);
-            if (status != "active")
-            {
-                Color statusColor = status == "error" ? GpuPink : status == "stale" ? CpuBlue : Dark;
-                string title = FpsStatusTitle(status);
-                if (status == "error" && String.IsNullOrEmpty(fps.CaptureStatus))
-                    title = "帧数据读取失败";
-                else if (status == "error" && fps.CaptureStatus == "source_unavailable")
-                    title = "显卡检测源不可用";
-                DrawText(g, title, fonts.Sans20Bold, statusColor, x + 24, y + 48);
-                DrawText(g, FitText(g, FpsStatusDetail(fps, status), fonts.Sans12, 384), fonts.Sans12, Muted, x + 24, y + 80);
-                return;
-            }
-
-            string current = FormatWholeOptional(fps == null ? null : fps.Current);
-            DrawText(g, current, fonts.Mono64Bold, Dark, x + 24, y + 32);
-            DrawText(g, "FPS", fonts.Sans16Bold, Dark, x + 24 + MeasureWidth(g, current, fonts.Mono64Bold) + 10, y + 68);
-            DrawRightText(g, fps.FrameOrigin ?? "归属未知", fonts.Sans10Bold, NetGreen, x + 258, y + 18, 150, 14);
-
-            DrawMiniPanel(g, fonts, x + 184, y + 44, 68, 54, "平均", FormatWholeOptional(fps == null ? null : fps.Average), Dark);
-            DrawMiniPanel(g, fonts, x + 258, y + 44, 64, 54, "1%低", FormatWholeOptional(fps == null ? null : fps.Low1Percent), GpuPink);
-            DrawMiniPanel(g, fonts, x + 328, y + 44, 80, 54, "帧时间", FormatFrameTimeCompact(fps == null ? null : fps.FrameTimeMs), Dark);
-        }
-
-        private static void DrawMemory(Graphics g, FontSet fonts, MemorySnapshot memory, GpuSnapshot gpu)
-        {
-            const float x = 24;
-            const float y = 832;
-            DrawCard(g, x, y, 432, 160, Hex("#0ea5e9"));
-            DrawText(g, "RAM 内存 / VRAM 显存", fonts.Title, Green, x + 24, y + 18);
-
-            double ramPct = Value(First(memory == null ? null : memory.RamUsagePercent, memory == null ? null : memory.UsedPercent));
-            DrawText(g, "RAM 使用率", fonts.Sans13Bold, Dark, x + 24, y + 41);
-            DrawText(g, FormatWhole(ramPct) + "%", fonts.Sans13Bold, CpuBlue, x + 106, y + 41);
-            string ramDetails = FormatGb(First(memory == null ? null : memory.RamUsedGb, memory == null ? null : memory.UsedGb), "0.0") + " / " + FormatGb(First(memory == null ? null : memory.RamTotalGb, memory == null ? null : memory.TotalGb), "0.0");
-            DrawRightText(g, ramDetails, fonts.Mono12Bold, Muted, x + 216, y + 42, 192, 16);
-            DrawProgress(g, x + 24, y + 62, 384, 6, ramPct, CpuBlue, CpuBlue2, false);
-
-            double vramPct = Value(First(memory == null ? null : memory.VramUsagePercent, PercentFromValues(memory == null ? null : memory.VramUsedGb, memory == null ? null : memory.VramTotalGb)));
-            DrawText(g, "VRAM 使用率", fonts.Sans13Bold, Dark, x + 24, y + 81);
-            DrawText(g, FormatWhole(vramPct) + "%", fonts.Sans13Bold, GpuPink, x + 114, y + 81);
-            string vramClock = "显存频率 " + FormatGhz(First(gpu == null ? null : gpu.MemoryClockGhz, GhzFromMhz(gpu == null ? null : gpu.MemoryClockMhz)));
-            DrawRightText(g, vramClock, fonts.Sans12, Muted, x + 216, y + 82, 192, 16);
-            DrawProgress(g, x + 24, y + 102, 384, 6, vramPct, GpuPink, GpuPink2, false);
-
-            double[] dimm = memory == null ? null : memory.ModuleTemperaturesCelsius;
-            DrawMetricPill(g, fonts, x + 24, y + 122, 120, "主板 " + FormatTemperature(memory == null ? null : memory.MotherboardTemperatureCelsius), Hex("#ecfdf5"), Dark);
-            DrawMetricPill(g, fonts, x + 150, y + 122, 120, "DIMM A " + FormatTemperature(ArrayValue(dimm, 0)), Hex("#e0f2fe"), CpuBlue);
-            DrawMetricPill(g, fonts, x + 276, y + 122, 132, "DIMM B " + FormatTemperature(ArrayValue(dimm, 1)), Hex("#fce7f3"), GpuPink);
-        }
-
-        private static void DrawNetwork(Graphics g, FontSet fonts, NetworkSnapshot network)
-        {
-            const float x = 24;
-            const float y = 1006;
-            DrawCard(g, x, y, 432, 180, NetGreen);
-            DrawText(g, "网络实时速率", fonts.Title, Green, x + 24, y + 17);
-
-            DrawFittedText(g, "↓" + FormatRateCompact(First(network == null ? null : network.DownloadBytesPerSecond, network == null ? null : network.RxBytesPerSecond)), new Font[] { fonts.Sans30Bold, fonts.Sans28Bold, fonts.Sans24Bold, fonts.Sans20Bold }, NetGreen, x + 24, y + 39, 176);
-            DrawText(g, "下载速度", fonts.Sans12Bold, Muted, x + 24, y + 72);
-
-            DrawFittedText(g, "↑" + FormatRateCompact(First(network == null ? null : network.UploadBytesPerSecond, network == null ? null : network.TxBytesPerSecond)), new Font[] { fonts.Sans30Bold, fonts.Sans28Bold, fonts.Sans24Bold, fonts.Sans20Bold }, CpuBlue, x + 216, y + 39, 192);
-            DrawText(g, "上传速度", fonts.Sans12Bold, Muted, x + 216, y + 72);
-
-            DrawMetricPill(g, fonts, x + 24, y + 105, 188, "延迟 " + FormatMsCompact(network == null ? null : network.PingMs), Hex("#ecfdf5"), Dark);
-            DrawMetricPill(g, fonts, x + 220, y + 105, 188, "抖动 " + FormatMsCompact(network == null ? null : network.JitterMs), Hex("#ecfdf5"), Muted);
-            DrawMetricPill(g, fonts, x + 24, y + 137, 188, "丢包 " + FormatPercent(network == null ? null : network.PacketLossPercent), Hex("#e0f2fe"), CpuBlue);
-            DrawMetricPill(g, fonts, x + 220, y + 137, 188, FormatDpcMetric(network == null ? null : network.DpcPercent), Hex("#fce7f3"), GpuPink);
-        }
-
-        private static void DrawDisks(Graphics g, FontSet fonts, PhysicalDiskSnapshot[] physicalDisks, DiskSnapshot[] legacyDisks)
-        {
-            const float x = 24;
-            const float y = 1200;
-            DrawCard(g, x, y, 432, 474, DiskGreen);
-            DrawText(g, "物理磁盘 / 实时 I/O", fonts.Title, Green, x + 24, y + 17);
-            DrawRightText(g, "最多显示 4 块", fonts.Sans10Bold, Muted, x + 280, y + 18, 128, 14);
-
-            PhysicalDiskSnapshot[] disks = ResolvePhysicalDisks(physicalDisks, legacyDisks);
-            int count = disks == null ? 0 : Math.Min(4, disks.Length);
-            if (count == 0)
-            {
-                DrawCenteredText(g, "无物理磁盘数据", fonts.Sans13Bold, Muted, x + 24, y + 180, 384, 24);
-            }
-            else
-            {
-                for (int i = 0; i < count; i++)
-                {
-                    float rowY = y + 49 + i * 100;
-                    DrawPhysicalDiskRow(g, fonts, disks[i], i, x + 24, rowY);
-                    if (i < count - 1)
-                    {
-                        DrawLine(g, x + 24, rowY + 90, x + 408, rowY + 90, GreenLine, 1.1f);
-                    }
-                }
-            }
-        }
-
-        private static void DrawPhysicalDiskRow(Graphics g, FontSet fonts, PhysicalDiskSnapshot disk, int index, float x, float y)
-        {
-            if (disk == null)
-            {
-                disk = new PhysicalDiskSnapshot();
-            }
-
-            Color accent = index % 3 == 0 ? CpuBlue : index % 3 == 1 ? DiskGreen : GpuPink;
-            DrawText(g, FitText(g, PhysicalDiskDisplayName(disk), fonts.Sans14Bold, 236), fonts.Sans14Bold, Dark, x, y + 1);
-            DrawRightText(g, FitText(g, PhysicalDiskIdentity(disk), fonts.Sans12Bold, 140), fonts.Sans12Bold, Muted, x + 244, y + 3, 140, 18);
-
-            string capacity = FormatPhysicalDiskCapacity(disk);
-            DrawDiskMetricPill(g, fonts, x, y + 27, 88, PhysicalDiskVolumes(disk), Hex("#f2faf6"), Muted);
-            DrawDiskMetricPill(g, fonts, x + 92, y + 27, 184, capacity, Hex("#ecfdf5"), accent);
-            DrawDiskMetricPill(g, fonts, x + 280, y + 27, 104, "活动 " + FormatPercent(disk.ActivityPercent), Hex("#dcfce7"), Green);
-            DrawDiskMetricPill(g, fonts, x, y + 61, 190, "读取 " + FormatDiskRateCompact(disk.ReadBytesPerSecond), Hex("#e0f2fe"), CpuBlue);
-            DrawDiskMetricPill(g, fonts, x + 194, y + 61, 190, "写入 " + FormatDiskRateCompact(disk.WriteBytesPerSecond), Hex("#fce7f3"), GpuPink);
-        }
-
-        private static void DrawApps(Graphics g, FontSet fonts, ProcessSnapshot[] processes)
-        {
-            const float x = 24;
-            const float y = 1688;
-            DrawCard(g, x, y, 432, 216, Indigo);
-            DrawText(g, "应用资源排行", fonts.Title, Green, x + 24, y + 18);
-
-            for (int i = 0; i < 3; i++)
-            {
-                float rowY = y + 43 + i * 54;
-                ProcessSnapshot process = processes != null && i < processes.Length ? processes[i] : null;
-                DrawProcessRow(g, fonts, process, i, x + 24, rowY);
-                if (i < 2)
-                {
-                    DrawLine(g, x + 24, rowY + 50, x + 408, rowY + 50, GreenLine, 1.2f);
-                }
-            }
-        }
-
-        private static void DrawProcessRow(Graphics g, FontSet fonts, ProcessSnapshot process, int index, float x, float y)
-        {
-            if (process == null)
-            {
-                process = new ProcessSnapshot { Name = "--" };
-            }
-
-            string name = Safe(process.Name, "--");
-            DrawProcessName(g, fonts, name, "", x, y + 10, 225);
-            DrawMetricBox(g, fonts, x + 240, y + 10, 68, "CPU", FormatProcessPercent(process.CpuPercent), Hex("#e0f2fe"), Hex("#0369a1"));
-            DrawMetricBox(g, fonts, x + 316, y + 10, 68, "RAM", FormatProcessMemory(process), Hex("#dcfce7"), Green);
-        }
-
-        private static int DrawProcessName(Graphics g, FontSet fonts, string name, string description, float x, float y, float maxWidth)
-        {
-            if (MeasureWidth(g, name, fonts.Sans16Bold) > maxWidth)
-            {
-                string[] lines = WrapTextWithoutEllipsis(g, name, fonts.Sans16Bold, maxWidth, 2);
-                DrawText(g, lines.Length > 0 ? lines[0] : "", fonts.Sans16Bold, Dark, x, y + 3);
-                if (lines.Length > 1)
-                {
-                    DrawText(g, lines[1], fonts.Sans16Bold, Dark, x, y + 25);
-                    return 2;
-                }
-                return 1;
-            }
-
-            DrawText(g, name, fonts.Sans16Bold, Dark, x, y + 3);
-            return 1;
-        }
-
-        private static void DrawMiniPanel(Graphics g, FontSet fonts, float x, float y, float width, float height, string label, string value, Color valueColor)
-        {
-            FillRoundRect(g, x, y, width, height, 6, MiniFill);
-            DrawRoundRect(g, x, y, width, height, 6, MiniBorder, 0.8f);
-            DrawText(g, label, fonts.Sans12Bold, Muted, x + 12, y + 8);
-            DrawFittedText(g, value, new Font[] { fonts.Mono16Bold, fonts.Mono14Bold }, valueColor, x + 12, y + 27, width - 20);
-        }
-
-        private static void DrawMetricPill(Graphics g, FontSet fonts, float x, float y, float width, string text, Color fill, Color color)
-        {
-            FillRoundRect(g, x, y, width, 22, 5, fill);
-            DrawCenteredText(g, FitText(g, text, fonts.Mono11Bold, width - 10), fonts.Mono11Bold, color, x, y + 5, width, 13);
-        }
-
-        private static void DrawDiskMetricPill(Graphics g, FontSet fonts, float x, float y, float width, string text, Color fill, Color color)
-        {
-            FillRoundRect(g, x, y, width, 28, 6, fill);
-            DrawCenteredText(g, FitText(g, text, fonts.Mono12Bold, width - 12), fonts.Mono12Bold, color, x, y + 7, width, 15);
-        }
-
-        private static void DrawMetricBox(Graphics g, FontSet fonts, float x, float y, float width, string label, string value, Color fill, Color color)
-        {
-            FillRoundRect(g, x, y, width, 42, 6, fill);
-            DrawCenteredText(g, label, fonts.Sans10Bold, color, x, y + 7, width, 12);
-            DrawCenteredText(g, FitText(g, value, fonts.Mono14Bold, width - 10), fonts.Mono14Bold, color, x, y + 24, width, 14);
-        }
-
-        private static void DrawCard(Graphics g, float x, float y, float width, float height, Color accent)
-        {
-            using (GraphicsPath shadow = CreateRoundRect(x, y + 4, width, height, 14))
-            using (SolidBrush brush = new SolidBrush(Color.FromArgb(12, 2, 44, 30)))
-            {
-                g.FillPath(brush, shadow);
-            }
-
-            FillRoundRect(g, x, y, width, height, 14, CardFill);
-            DrawRoundRect(g, x, y, width, height, 14, CardBorder, 1f);
-            if (accent.A > 0)
-            {
-                FillRoundRect(g, x, y, 4, height, 2, accent);
-            }
-        }
-
-        private static void DrawProgress(Graphics g, float x, float y, float width, float height, double percent, Color start, Color end, bool showZeroStub)
-        {
-            FillRoundRect(g, x, y, width, height, height / 2f, Hex("#f0fdf4"));
-            double clamped = Clamp(percent, 0, 100);
-            float fillWidth = (float)(width * clamped / 100.0);
-            if (fillWidth <= 0 && showZeroStub)
-            {
-                fillWidth = 2;
-                start = Hex("#cbd5e1");
-                end = Hex("#cbd5e1");
-            }
-            if (fillWidth > 0)
-            {
-                if (fillWidth < 3)
-                {
-                    fillWidth = 3;
-                }
-                using (GraphicsPath path = CreateRoundRect(x, y, Math.Min(width, fillWidth), height, height / 2f))
-                using (LinearGradientBrush brush = new LinearGradientBrush(new RectangleF(x, y, Math.Max(1, fillWidth), height), start, end, LinearGradientMode.Horizontal))
-                {
-                    g.FillPath(brush, path);
-                }
-            }
-        }
-
-        private static void DrawHistory(Graphics g, float x, float y, float width, float height, double fallbackPercent, double[] history, Color color)
-        {
-            double[] values = history;
-            if (values == null || values.Length < 2)
-            {
-                values = new double[] { fallbackPercent, fallbackPercent, fallbackPercent, fallbackPercent };
-            }
-
-            PointF[] points = new PointF[values.Length];
-            for (int i = 0; i < values.Length; i++)
-            {
-                float px = x + width * i / Math.Max(1, values.Length - 1);
-                float py = y + height - (float)(height * Clamp(values[i], 0, 100) / 100.0);
-                points[i] = new PointF(px, py);
-            }
-
-            using (GraphicsPath fill = new GraphicsPath())
-            using (GraphicsPath line = new GraphicsPath())
-            using (SolidBrush areaBrush = new SolidBrush(Color.FromArgb(26, color)))
-            using (Pen pen = new Pen(color, 1.8f))
-            {
-                if (points.Length >= 3)
-                {
-                    fill.AddCurve(points, 0.45f);
-                    line.AddCurve(points, 0.45f);
-                }
-                else
-                {
-                    fill.AddLines(points);
-                    line.AddLines(points);
-                }
-                fill.AddLine(points[points.Length - 1].X, y + height, x, y + height);
-                fill.CloseFigure();
-                g.FillPath(areaBrush, fill);
-                g.DrawPath(pen, line);
-            }
-        }
-
-        private static void DrawDownArrow(Graphics g, float x, float y, Color color)
-        {
-            using (Pen pen = new Pen(color, 2.5f))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                g.DrawLine(pen, x, y, x, y + 16);
-                g.DrawLine(pen, x - 5, y + 11, x, y + 16);
-                g.DrawLine(pen, x + 5, y + 11, x, y + 16);
-            }
-        }
-
-        private static void DrawUpArrow(Graphics g, float x, float y, Color color)
-        {
-            using (Pen pen = new Pen(color, 2.5f))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                g.DrawLine(pen, x, y + 16, x, y);
-                g.DrawLine(pen, x - 5, y + 5, x, y);
-                g.DrawLine(pen, x + 5, y + 5, x, y);
-            }
-        }
-
-        private static void FillRoundRect(Graphics g, float x, float y, float width, float height, float radius, Color color)
-        {
-            using (GraphicsPath path = CreateRoundRect(x, y, width, height, radius))
-            using (SolidBrush brush = new SolidBrush(color))
-            {
-                g.FillPath(brush, path);
-            }
-        }
-
-        private static void DrawRoundRect(Graphics g, float x, float y, float width, float height, float radius, Color color, float strokeWidth)
-        {
-            using (GraphicsPath path = CreateRoundRect(x, y, width, height, radius))
-            using (Pen pen = new Pen(color, strokeWidth))
-            {
-                g.DrawPath(pen, path);
-            }
-        }
-
-        private static GraphicsPath CreateRoundRect(float x, float y, float width, float height, float radius)
-        {
-            float diameter = Math.Max(0, Math.Min(radius * 2f, Math.Min(width, height)));
-            GraphicsPath path = new GraphicsPath();
-            if (diameter <= 0)
-            {
-                path.AddRectangle(new RectangleF(x, y, width, height));
-                path.CloseFigure();
-                return path;
-            }
-
-            RectangleF arc = new RectangleF(x, y, diameter, diameter);
-            path.AddArc(arc, 180, 90);
-            arc.X = x + width - diameter;
-            path.AddArc(arc, 270, 90);
-            arc.Y = y + height - diameter;
-            path.AddArc(arc, 0, 90);
-            arc.X = x;
-            path.AddArc(arc, 90, 90);
-            path.CloseFigure();
-            return path;
-        }
-
-        private static void DrawText(Graphics g, string text, Font font, Color color, float x, float y)
-        {
-            using (SolidBrush brush = new SolidBrush(color))
-            {
-                g.DrawString(Safe(text, ""), font, brush, x, y, StringFormat.GenericTypographic);
-            }
-        }
-
-        private static void DrawFittedText(Graphics g, string text, Font[] fonts, Color color, float x, float y, float maxWidth)
-        {
-            Font selected = fonts[fonts.Length - 1];
-            for (int i = 0; i < fonts.Length; i++)
-            {
-                if (MeasureWidth(g, text, fonts[i]) <= maxWidth)
-                {
-                    selected = fonts[i];
-                    break;
-                }
-            }
-            DrawText(g, FitText(g, text, selected, maxWidth), selected, color, x, y);
-        }
-
-        private static void DrawCenteredText(Graphics g, string text, Font font, Color color, float x, float y, float width, float height)
-        {
-            using (StringFormat format = new StringFormat())
-            using (SolidBrush brush = new SolidBrush(color))
-            {
-                format.Alignment = StringAlignment.Center;
-                format.LineAlignment = StringAlignment.Center;
-                format.Trimming = StringTrimming.EllipsisCharacter;
-                format.FormatFlags = StringFormatFlags.NoWrap;
-                g.DrawString(Safe(text, ""), font, brush, new RectangleF(x, y, width, height), format);
-            }
-        }
-
-        private static void DrawRightText(Graphics g, string text, Font font, Color color, float x, float y, float width, float height)
-        {
-            using (StringFormat format = new StringFormat())
-            using (SolidBrush brush = new SolidBrush(color))
-            {
-                format.Alignment = StringAlignment.Far;
-                format.LineAlignment = StringAlignment.Near;
-                format.Trimming = StringTrimming.EllipsisCharacter;
-                format.FormatFlags = StringFormatFlags.NoWrap;
-                g.DrawString(Safe(text, ""), font, brush, new RectangleF(x, y, width, height), format);
-            }
-        }
-
-        private static void DrawLine(Graphics g, float x1, float y1, float x2, float y2, Color color, float width)
-        {
-            using (Pen pen = new Pen(color, width))
-            {
-                g.DrawLine(pen, x1, y1, x2, y2);
-            }
-        }
-
-        private static void DrawDashedLine(Graphics g, float x1, float y1, float x2, float y2, Color color)
-        {
-            using (Pen pen = new Pen(color, 1f))
-            {
-                pen.DashPattern = new float[] { 3f, 3f };
-                g.DrawLine(pen, x1, y1, x2, y2);
-            }
-        }
-
-        private static void FillEllipse(Graphics g, float x, float y, float width, float height, Color color)
-        {
-            using (SolidBrush brush = new SolidBrush(color))
-            {
-                g.FillEllipse(brush, x, y, width, height);
-            }
-        }
-
-        private static string FitText(Graphics g, string text, Font font, float maxWidth)
-        {
-            text = Safe(text, "");
-            if (maxWidth <= 0)
-            {
-                return "";
-            }
-            if (MeasureWidth(g, text, font) <= maxWidth)
-            {
-                return text;
-            }
-
-            const string ellipsis = "...";
-            if (MeasureWidth(g, ellipsis, font) > maxWidth)
-            {
-                return "";
-            }
-
-            int low = 0;
-            int high = text.Length;
-            int best = 0;
-            while (low <= high)
-            {
-                int mid = (low + high) / 2;
-                string candidate = text.Substring(0, mid).TrimEnd() + ellipsis;
-                if (MeasureWidth(g, candidate, font) <= maxWidth)
-                {
-                    best = mid;
-                    low = mid + 1;
-                }
-                else
-                {
-                    high = mid - 1;
-                }
-            }
-
-            return text.Substring(0, best).TrimEnd() + ellipsis;
-        }
-
-        private static string[] WrapText(Graphics g, string text, Font font, float maxWidth, int maxLines)
-        {
-            List<string> lines = new List<string>();
-            string remaining = Safe(text, "").Trim();
-            while (remaining.Length > 0 && lines.Count < maxLines)
-            {
-                if (MeasureWidth(g, remaining, font) <= maxWidth)
-                {
-                    lines.Add(remaining);
-                    break;
-                }
-
-                if (lines.Count == maxLines - 1)
-                {
-                    lines.Add(FitText(g, remaining, font, maxWidth));
-                    break;
-                }
-
-                int best = 1;
-                for (int i = 1; i <= remaining.Length; i++)
-                {
-                    if (MeasureWidth(g, remaining.Substring(0, i), font) > maxWidth)
-                    {
-                        break;
-                    }
-                    best = i;
-                }
-
-                int breakAt = PreferredBreak(remaining, best);
-                if (breakAt <= 0)
-                {
-                    breakAt = best;
-                }
-
-                lines.Add(remaining.Substring(0, breakAt).TrimEnd('-', '_', '.', ' '));
-                remaining = remaining.Substring(Math.Min(remaining.Length, breakAt)).TrimStart('-', '_', '.', ' ');
-            }
-
-            if (lines.Count == 0)
-            {
-                lines.Add("");
-            }
-            return lines.ToArray();
-        }
-
-        private static string[] WrapTextWithoutEllipsis(Graphics g, string text, Font font, float maxWidth, int maxLines)
-        {
-            List<string> lines = new List<string>();
-            string remaining = Safe(text, "").Trim();
-            while (remaining.Length > 0 && lines.Count < maxLines)
-            {
-                if (MeasureWidth(g, remaining, font) <= maxWidth)
-                {
-                    lines.Add(remaining);
-                    break;
-                }
-
-                int best = 1;
-                for (int i = 1; i <= remaining.Length; i++)
-                {
-                    if (MeasureWidth(g, remaining.Substring(0, i), font) > maxWidth)
-                    {
-                        break;
-                    }
-                    best = i;
-                }
-
-                int breakAt = PreferredBreak(remaining, best);
-                if (breakAt <= 0)
-                {
-                    breakAt = best;
-                }
-
-                lines.Add(remaining.Substring(0, Math.Min(remaining.Length, breakAt)).TrimEnd('-', '_', '.', ' '));
-                remaining = remaining.Substring(Math.Min(remaining.Length, breakAt)).TrimStart('-', '_', '.', ' ');
-            }
-
-            if (lines.Count == 0)
-            {
-                lines.Add("");
-            }
-            return lines.ToArray();
-        }
-
-        private static int PreferredBreak(string text, int maxIndex)
-        {
-            int limit = Math.Min(maxIndex, text.Length - 1);
-            for (int i = limit; i >= Math.Max(1, limit - 12); i--)
-            {
-                char ch = text[i];
-                if (ch == ' ' || ch == '-' || ch == '_' || ch == '.' || ch == '/')
-                {
-                    return i;
-                }
-            }
-            return maxIndex;
-        }
-
-        private static float MeasureWidth(Graphics g, string text, Font font)
-        {
-            return g.MeasureString(Safe(text, ""), font, 2000, StringFormat.GenericTypographic).Width;
         }
 
         internal static TimeSnapshot ResolveHeaderTimeForTest(TimeSnapshot time, DateTime now)
@@ -762,118 +760,6 @@ namespace TURZX.SideScreen
                 Timestamp = time == null ? null : time.Timestamp,
                 UpdateIntervalSeconds = time == null ? null : time.UpdateIntervalSeconds
             };
-        }
-
-        private static TimeSnapshot CoerceTime(object value)
-        {
-            TimeSnapshot typed = value as TimeSnapshot;
-            if (typed != null)
-            {
-                return typed;
-            }
-
-            string raw = value as string;
-            if (!String.IsNullOrWhiteSpace(raw))
-            {
-                DateTimeOffset parsed;
-                if (DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsed))
-                {
-                    DateTime local = parsed.DateTime;
-                    return new TimeSnapshot
-                    {
-                        Date = local.ToString("yyyy-MM-dd", Invariant),
-                        Weekday = ChineseWeekday(local),
-                        Time = local.ToString("HH:mm:ss", Invariant),
-                        Timestamp = raw
-                    };
-                }
-
-                return new TimeSnapshot
-                {
-                    Date = DisplayNow().ToString("yyyy-MM-dd", Invariant),
-                    Weekday = ChineseWeekday(DisplayNow()),
-                    Time = raw,
-                    Timestamp = raw
-                };
-            }
-
-            return null;
-        }
-
-        private static string GpuDisplayName(GpuSnapshot gpu)
-        {
-            if (gpu == null)
-            {
-                return "GPU";
-            }
-            return Safe(!String.IsNullOrWhiteSpace(gpu.Model) ? gpu.Model : gpu.Name, "GPU");
-        }
-
-        private static string ForegroundName(ForegroundAppSnapshot app)
-        {
-            if (app == null)
-            {
-                return "--";
-            }
-            return Safe(!String.IsNullOrWhiteSpace(app.Name) ? app.Name : app.ProcessName, "--");
-        }
-
-        private static string NormalizeDrive(string drive)
-        {
-            string value = Safe(drive, "--").Trim();
-            if (value.EndsWith("\\", StringComparison.Ordinal))
-            {
-                value = value.Substring(0, value.Length - 1);
-            }
-            return value;
-        }
-
-        private static string FormatWeather(WeatherSnapshot weather)
-        {
-            string city = Safe(weather == null ? null : weather.City, "--");
-            bool hasTemp = !String.IsNullOrWhiteSpace(weather == null ? null : weather.TemperatureText)
-                || First(weather == null ? null : weather.TemperatureCelsius, weather == null ? null : weather.TemperatureC).HasValue;
-            string temp = !String.IsNullOrWhiteSpace(weather == null ? null : weather.TemperatureText)
-                ? weather.TemperatureText
-                : FormatTemperature(First(weather == null ? null : weather.TemperatureCelsius, weather == null ? null : weather.TemperatureC));
-            string condition = Safe(!String.IsNullOrWhiteSpace(weather == null ? null : weather.Condition) ? weather.Condition : (weather == null ? null : weather.Summary), "--");
-            if (!hasTemp && condition == "--")
-            {
-                return city == "--" ? "天气暂无数据" : city + " 天气暂无";
-            }
-            return city + " " + temp + " " + condition;
-        }
-
-        private static string WeatherDetailLine(WeatherSnapshot weather)
-        {
-            List<string> parts = new List<string>();
-            parts.Add("AQI " + (weather != null && weather.Aqi.HasValue ? FormatInt(weather.Aqi) : "--"));
-            if (weather != null && weather.HumidityPercent.HasValue)
-            {
-                parts.Add("湿度 " + FormatPercent(weather.HumidityPercent));
-            }
-            return parts.Count == 0 ? "" : String.Join(" · ", parts.ToArray());
-        }
-
-        private static string NetworkDetailLine(NetworkSnapshot network)
-        {
-            if (network == null)
-            {
-                return "延迟采样中";
-            }
-            if (network.JitterMs.HasValue && network.PacketLossPercent.HasValue)
-            {
-                return "抖" + FormatNumber(network.JitterMs, "0.#") + " 丢" + FormatPercent(network.PacketLossPercent);
-            }
-            if (network.JitterMs.HasValue)
-            {
-                return "抖" + FormatNumber(network.JitterMs, "0.#");
-            }
-            if (network.PacketLossPercent.HasValue)
-            {
-                return "丢" + FormatPercent(network.PacketLossPercent);
-            }
-            return "延迟采样中";
         }
 
         private static string FpsStatus(FpsSnapshot fps)
@@ -940,7 +826,7 @@ namespace TURZX.SideScreen
             {
                 if (fps != null && fps.SampleAgeSeconds.HasValue)
                 {
-                    return "TimeAudit 最近样本 " + FormatNumber(fps.SampleAgeSeconds, "0.#") + "s 前";
+                    return "TimeAudit 最近样本 " + Number(fps.SampleAgeSeconds, "0.#") + "s 前";
                 }
                 return "TimeAudit 最近样本已失效";
             }
@@ -955,60 +841,6 @@ namespace TURZX.SideScreen
             return String.IsNullOrWhiteSpace(suppliedDetail) ? "TimeAudit 正在等待新帧" : suppliedDetail;
         }
 
-        private static string FormatTemperature(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return FormatNumber(value, "0") + "°C";
-        }
-
-        private static string FormatWatts(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return FormatNumber(value, "0") + "W";
-        }
-
-        private static string FormatGhz(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return FormatNumber(value, "0.##") + " GHz";
-        }
-
-        private static string FormatVoltage(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return FormatNumber(value, "0.00") + " V";
-        }
-
-        private static string FormatMs(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return FormatNumber(value, "0.#") + " ms";
-        }
-
-        private static string FormatMsCompact(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return FormatNumber(value, "0.#") + "ms";
-        }
-
         private static string FormatFrameTimeCompact(double? value)
         {
             if (!value.HasValue || double.IsNaN(value.Value) || double.IsInfinity(value.Value))
@@ -1019,112 +851,21 @@ namespace TURZX.SideScreen
             double milliseconds = Math.Max(0, value.Value);
             if (milliseconds >= 3600000)
             {
-                return FormatNumber(milliseconds / 3600000, "0.#") + "h";
+                return Number(milliseconds / 3600000, "0.#") + "h";
             }
             if (milliseconds >= 60000)
             {
-                return FormatNumber(milliseconds / 60000, "0.#") + "m";
+                return Number(milliseconds / 60000, "0.#") + "m";
             }
             if (milliseconds >= 999.5)
             {
-                return FormatNumber(milliseconds / 1000, "0.#") + "s";
+                return Number(milliseconds / 1000, "0.#") + "s";
             }
             if (milliseconds >= 100)
             {
-                return FormatNumber(milliseconds, "0") + "ms";
+                return Number(milliseconds, "0") + "ms";
             }
-            return FormatNumber(milliseconds, "0.#") + "ms";
-        }
-
-        private static string FormatDpcMetric(double? value)
-        {
-            return "DPC占用 " + FormatPercentOneDecimal(value);
-        }
-
-        private static string FormatGb(double? value, string pattern)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return FormatNumber(value, pattern) + " GB";
-        }
-
-        private static string FormatMemoryGb(double? value)
-        {
-            return FormatNumber(value, "0.#") + "G";
-        }
-
-        private static string FormatProcessMemory(ProcessSnapshot process)
-        {
-            if (process == null)
-            {
-                return "--";
-            }
-            if (process.MemoryGb.HasValue)
-            {
-                return FormatMemoryGb(process.MemoryGb);
-            }
-            if (process.MemoryMb.HasValue)
-            {
-                return FormatMemoryGb(process.MemoryMb.Value / 1024.0);
-            }
-            return "--";
-        }
-
-        private static string FormatDiskFree(DiskSnapshot disk)
-        {
-            if (disk == null)
-            {
-                return "--";
-            }
-            if (!String.IsNullOrWhiteSpace(disk.FreeText))
-            {
-                return disk.FreeText;
-            }
-            if (disk.FreeGb.HasValue)
-            {
-                if (disk.FreeGb.Value >= 1024)
-                {
-                    return (disk.FreeGb.Value / 1024.0).ToString("0.#", Invariant) + " TB 可用";
-                }
-                return FormatNumber(disk.FreeGb, "0") + " GB 可用";
-            }
-            return "--";
-        }
-
-        private static PhysicalDiskSnapshot[] ResolvePhysicalDisks(PhysicalDiskSnapshot[] physicalDisks, DiskSnapshot[] legacyDisks)
-        {
-            if (physicalDisks != null && physicalDisks.Length > 0)
-            {
-                return physicalDisks;
-            }
-            // Logical volumes cannot safely preserve the physical-disk filtering contract:
-            // they can duplicate a multi-volume SSD and reintroduce RECOVER/small USB drives.
-            return new PhysicalDiskSnapshot[0];
-        }
-
-        private static string PhysicalDiskIdentity(PhysicalDiskSnapshot disk)
-        {
-            List<string> parts = new List<string>();
-            if (disk != null && !String.IsNullOrWhiteSpace(disk.BusType))
-            {
-                parts.Add(disk.BusType.Trim());
-            }
-            if (
-                disk != null
-                && !String.IsNullOrWhiteSpace(disk.MediaType)
-                && !String.Equals(disk.MediaType.Trim(), "Unspecified", StringComparison.OrdinalIgnoreCase)
-                && !String.Equals(disk.MediaType.Trim(), "Unknown", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                parts.Add(disk.MediaType.Trim());
-            }
-            if (disk != null && disk.TemperatureCelsius.HasValue)
-            {
-                parts.Add(FormatTemperature(disk.TemperatureCelsius));
-            }
-            return parts.Count == 0 ? "总线 -- · 温度 --" : String.Join(" · ", parts.ToArray());
+            return Number(milliseconds, "0.#") + "ms";
         }
 
         private static string PhysicalDiskDisplayName(PhysicalDiskSnapshot disk)
@@ -1146,189 +887,6 @@ namespace TURZX.SideScreen
             return model;
         }
 
-        private static string PhysicalDiskVolumes(PhysicalDiskSnapshot disk)
-        {
-            string[] volumes = disk == null || disk.VolumeDrives == null || disk.VolumeDrives.Length == 0
-                ? (disk == null ? null : disk.Volumes)
-                : disk.VolumeDrives;
-            if (volumes == null || volumes.Length == 0)
-            {
-                return "卷 --";
-            }
-            string[] normalized = new string[volumes.Length];
-            for (int i = 0; i < volumes.Length; i++)
-            {
-                normalized[i] = NormalizeDrive(volumes[i]);
-            }
-            return "卷 " + String.Join("/", normalized);
-        }
-
-        private static string FormatPhysicalDiskCapacity(PhysicalDiskSnapshot disk)
-        {
-            if (disk == null)
-            {
-                return "--";
-            }
-            string capacity = FormatCapacityCompact(First(disk.CapacityGb, disk.TotalGb));
-            string used = FormatPercent(disk.UsedPercent);
-            string free = FormatCapacityCompact(disk.FreeGb);
-            return capacity + "·" + used + "·余" + free;
-        }
-
-        private static string FormatCapacityCompact(double? valueGb)
-        {
-            if (!valueGb.HasValue)
-            {
-                return "--";
-            }
-            double value = Math.Max(0, valueGb.Value);
-            if (value >= 1024)
-            {
-                return (value / 1024.0).ToString(value >= 10240 ? "0.#" : "0.0", Invariant) + "T";
-            }
-            return value.ToString(value >= 100 ? "0" : "0.#", Invariant) + "G";
-        }
-
-        private static string FormatRate(double? bytesPerSecond)
-        {
-            if (!bytesPerSecond.HasValue)
-            {
-                return "--";
-            }
-
-            double value = Math.Max(0, bytesPerSecond.Value);
-            if (value < 1024)
-            {
-                return value.ToString("0", Invariant) + " B/s";
-            }
-            value = value / 1024.0;
-            if (value < 1024)
-            {
-                return value.ToString("0", Invariant) + " KB/s";
-            }
-            value = value / 1024.0;
-            if (value < 1024)
-            {
-                return value.ToString("0.#", Invariant) + " MB/s";
-            }
-            return (value / 1024.0).ToString("0.#", Invariant) + " GB/s";
-        }
-
-        private static string FormatRateCompact(double? bytesPerSecond)
-        {
-            return FormatRate(bytesPerSecond).Replace(" ", "");
-        }
-
-        private static string FormatDiskRateCompact(double? bytesPerSecond)
-        {
-            if (!bytesPerSecond.HasValue)
-            {
-                return "--";
-            }
-            double value = Math.Max(0, bytesPerSecond.Value);
-            if (value < 1024)
-            {
-                return value.ToString("0", Invariant) + "B/s";
-            }
-            value /= 1024.0;
-            if (value < 1024)
-            {
-                return value.ToString("0", Invariant) + "K/s";
-            }
-            value /= 1024.0;
-            if (value < 1024)
-            {
-                return value.ToString(value < 10 ? "0.#" : "0", Invariant) + "M/s";
-            }
-            value /= 1024.0;
-            return value.ToString(value < 10 ? "0.#" : "0", Invariant) + "G/s";
-        }
-
-        private static string FormatPercent(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return FormatWhole(Value(value)) + "%";
-        }
-
-        private static string FormatPercentOneDecimal(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return Clamp(value.Value, 0, 100).ToString("0.0", Invariant) + "%";
-        }
-
-        private static string FormatPaddedPercent(double? value)
-        {
-            int rounded = (int)Math.Round(Clamp(Value(value), 0, 100));
-            return rounded.ToString("00", Invariant) + "%";
-        }
-
-        private static string FormatProcessPercent(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            int rounded = (int)Math.Round(Clamp(Value(value), 0, 100));
-            return rounded.ToString("00", Invariant) + "%";
-        }
-
-        private static string FormatWhole(double value)
-        {
-            return ((int)Math.Round(value)).ToString("0", Invariant);
-        }
-
-        private static string FormatWholeOptional(double? value)
-        {
-            if (!value.HasValue || Double.IsNaN(value.Value) || Double.IsInfinity(value.Value))
-            {
-                return "--";
-            }
-            return FormatWhole(value.Value);
-        }
-
-        private static string FormatInt(int? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return value.Value.ToString("0", Invariant);
-        }
-
-        private static string FitPlain(string value, int maxLength)
-        {
-            string text = Safe(value, "");
-            if (maxLength <= 0 || text.Length <= maxLength)
-            {
-                return text;
-            }
-            return text.Substring(0, maxLength);
-        }
-
-        private static string FormatNumber(double? value, string pattern)
-        {
-            if (!value.HasValue || Double.IsNaN(value.Value) || Double.IsInfinity(value.Value))
-            {
-                return "--";
-            }
-            return value.Value.ToString(pattern, Invariant);
-        }
-
-        private static string FormatSeconds(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return "--";
-            }
-            return value.Value.ToString("0.#", Invariant) + "s";
-        }
-
         private static double? PercentFromValues(double? used, double? total)
         {
             if (!used.HasValue || !total.HasValue || total.Value <= 0)
@@ -1338,45 +896,9 @@ namespace TURZX.SideScreen
             return used.Value * 100.0 / total.Value;
         }
 
-        private static double? GhzFromMhz(double? value)
-        {
-            if (!value.HasValue)
-            {
-                return null;
-            }
-            return value.Value / 1000.0;
-        }
-
-        private static double? First(double? first, double? second)
-        {
-            return first.HasValue ? first : second;
-        }
-
         private static double? ArrayValue(double[] values, int index)
         {
             return values != null && index >= 0 && index < values.Length ? (double?)values[index] : null;
-        }
-
-        private static double Value(double? value)
-        {
-            if (!value.HasValue || Double.IsNaN(value.Value) || Double.IsInfinity(value.Value))
-            {
-                return 0;
-            }
-            return value.Value;
-        }
-
-        private static double Clamp(double value, double min, double max)
-        {
-            if (value < min)
-            {
-                return min;
-            }
-            if (value > max)
-            {
-                return max;
-            }
-            return value;
         }
 
         private static string Safe(string value, string fallback)
@@ -1410,113 +932,6 @@ namespace TURZX.SideScreen
         private static Color Hex(string value)
         {
             return ColorTranslator.FromHtml(value);
-        }
-
-        private sealed class FontSet : IDisposable
-        {
-            public readonly Font Sans8;
-            public readonly Font Sans8Bold;
-            public readonly Font Sans9;
-            public readonly Font Sans9Bold;
-            public readonly Font Sans10Bold;
-            public readonly Font Sans11;
-            public readonly Font Sans11Bold;
-            public readonly Font Sans12;
-            public readonly Font Sans12Bold;
-            public readonly Font Sans13Bold;
-            public readonly Font Sans14Bold;
-            public readonly Font Sans15Bold;
-            public readonly Font Sans16Bold;
-            public readonly Font Sans18Bold;
-            public readonly Font Sans20Bold;
-            public readonly Font Sans24Bold;
-            public readonly Font Sans28Bold;
-            public readonly Font Sans30Bold;
-            public readonly Font Title;
-            public readonly Font Mono10Bold;
-            public readonly Font Mono11Bold;
-            public readonly Font Mono12Bold;
-            public readonly Font Mono13Bold;
-            public readonly Font Mono14Bold;
-            public readonly Font Mono15Bold;
-            public readonly Font Mono16Bold;
-            public readonly Font Mono18Bold;
-            public readonly Font Mono40Bold;
-            public readonly Font Mono42Bold;
-            public readonly Font Mono44Bold;
-            public readonly Font Mono54Bold;
-            public readonly Font Mono60Bold;
-            public readonly Font Mono64Bold;
-            public readonly Font Mono68Bold;
-            public readonly Font Mono78Bold;
-
-            private readonly Font[] all;
-
-            public FontSet()
-            {
-                Sans8 = Sans(8, FontStyle.Regular);
-                Sans8Bold = Sans(8, FontStyle.Bold);
-                Sans9 = Sans(9, FontStyle.Regular);
-                Sans9Bold = Sans(9, FontStyle.Bold);
-                Sans10Bold = Sans(10, FontStyle.Bold);
-                Sans11 = Sans(11, FontStyle.Regular);
-                Sans11Bold = Sans(11, FontStyle.Bold);
-                Sans12 = Sans(12, FontStyle.Regular);
-                Sans12Bold = Sans(12, FontStyle.Bold);
-                Sans13Bold = Sans(13, FontStyle.Bold);
-                Sans14Bold = Sans(14, FontStyle.Bold);
-                Sans15Bold = Sans(15, FontStyle.Bold);
-                Sans16Bold = Sans(16, FontStyle.Bold);
-                Sans18Bold = Sans(18, FontStyle.Bold);
-                Sans20Bold = Sans(20, FontStyle.Bold);
-                Sans24Bold = Sans(24, FontStyle.Bold);
-                Sans28Bold = Sans(28, FontStyle.Bold);
-                Sans30Bold = Sans(30, FontStyle.Bold);
-                Title = Sans(10, FontStyle.Bold);
-                Mono10Bold = Mono(10, FontStyle.Bold);
-                Mono11Bold = Mono(11, FontStyle.Bold);
-                Mono12Bold = Mono(12, FontStyle.Bold);
-                Mono13Bold = Mono(13, FontStyle.Bold);
-                Mono14Bold = Mono(14, FontStyle.Bold);
-                Mono15Bold = Mono(15, FontStyle.Bold);
-                Mono16Bold = Mono(16, FontStyle.Bold);
-                Mono18Bold = Mono(18, FontStyle.Bold);
-                Mono40Bold = Mono(40, FontStyle.Bold);
-                Mono42Bold = Mono(42, FontStyle.Bold);
-                Mono44Bold = Mono(44, FontStyle.Bold);
-                Mono54Bold = Mono(54, FontStyle.Bold);
-                Mono60Bold = Mono(60, FontStyle.Bold);
-                Mono64Bold = Mono(64, FontStyle.Bold);
-                Mono68Bold = Mono(68, FontStyle.Bold);
-                Mono78Bold = Mono(78, FontStyle.Bold);
-
-                all = new Font[]
-                {
-                    Sans8, Sans8Bold, Sans9, Sans9Bold, Sans10Bold, Sans11, Sans11Bold, Sans12, Sans12Bold, Sans13Bold,
-                    Sans14Bold, Sans15Bold, Sans16Bold, Sans18Bold, Sans20Bold, Sans24Bold,
-                    Sans28Bold, Sans30Bold, Title, Mono10Bold, Mono11Bold, Mono12Bold, Mono13Bold,
-                    Mono14Bold, Mono15Bold, Mono16Bold, Mono18Bold, Mono40Bold, Mono42Bold,
-                    Mono44Bold, Mono54Bold, Mono60Bold, Mono64Bold, Mono68Bold, Mono78Bold
-                };
-            }
-
-            public void Dispose()
-            {
-                for (int i = 0; i < all.Length; i++)
-                {
-                    all[i].Dispose();
-                }
-            }
-
-            private static Font Sans(float size, FontStyle style)
-            {
-                return new Font("Microsoft YaHei UI", size, style, GraphicsUnit.Pixel);
-            }
-
-            private static Font Mono(float size, FontStyle style)
-            {
-                return new Font("Consolas", size, style, GraphicsUnit.Pixel);
-            }
         }
     }
 }

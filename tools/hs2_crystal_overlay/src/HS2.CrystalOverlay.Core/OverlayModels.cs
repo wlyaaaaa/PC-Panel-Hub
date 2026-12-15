@@ -15,6 +15,7 @@ public enum OverlayKind
     PhoneVerificationCode,
     PhoneCall,
     PhoneTransfer,
+    AiPending,
 }
 
 public enum OverlaySource
@@ -38,6 +39,8 @@ public enum OverlayLifetime
     Timed,
     WhileActive,
 }
+
+public sealed record AiPendingQuestion(string Id, string Title, string Detail, bool IsNew);
 
 public sealed record TypographyScale(
     double TitlePx,
@@ -72,6 +75,7 @@ public sealed record OverlayRequest(
     bool IsActive,
     OverlayVisualData? Visual = null)
 {
+    public DateTimeOffset? PostedAt { get; init; }
     public DateTimeOffset? ValidUntil { get; init; }
 
     public static OverlayRequest Active(

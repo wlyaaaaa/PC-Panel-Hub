@@ -193,7 +193,7 @@ if (-not $StreamOnly) {
     }
 
     Start-HiddenProcess -FilePath $python `
-        -ArgumentList @((Join-Path $scriptDir "top_processes_helper.py"), "--cache-path", (Join-Path $outDir "top-processes.json"), "--interval-seconds", "3", "--limit", "5") `
+        -ArgumentList @((Join-Path $scriptDir "top_processes_helper.py"), "--cache-path", (Join-Path $outDir "top-processes.json"), "--interval-seconds", "3", "--limit", "3") `
         -WorkingDirectory $scriptDir | Out-Null
     Write-StackLog "top processes helper launched"
     Write-StackStartupStage 'stack-helpers-done'

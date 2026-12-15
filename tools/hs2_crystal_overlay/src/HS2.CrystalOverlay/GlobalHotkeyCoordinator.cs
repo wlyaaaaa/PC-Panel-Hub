@@ -10,13 +10,11 @@ internal sealed class GlobalHotkeyCoordinator :
     IDisposable
 {
     private const int ClearHotkeyId = 0x4851;
-    private const int GlanceHotkeyId = 0x4852;
     private const int WmHotkey = 0x0312;
     private const int ErrorHotkeyAlreadyRegistered = 1409;
     private const uint ModWin = 0x0008;
     private const uint ModNoRepeat = 0x4000;
     private const uint KeyF1 = 0x70;
-    private const uint KeyF2 = 0x71;
     private const int KeyLeftWin = 0x5B;
     private const int KeyRightWin = 0x5C;
     private const int KeyControl = 0x11;
@@ -24,22 +22,21 @@ internal sealed class GlobalHotkeyCoordinator :
 
     private readonly DispatcherQueue dispatcher;
     private readonly Action clearDismissible;
-    private readonly Action toggleGlance;
+    private readonly Dictionary<int, Action> registered = [];
     private readonly GlobalHotkeyGestureState fallbackState = new();
     private readonly NativeMethods.LowLevelKeyboardProc hookCallback;
-    private bool clearRegistered;
-    private bool glanceRegistered;
     private nint keyboardHook;
     private bool disposed;
 
     internal GlobalHotkeyCoordinator(
         DispatcherQueue dispatcher,
         Action clearDismissible,
-        Action toggleGlance)
+        Action toggleGlance,
+        Action showQuestions,
+        Action reviewNotifications)
     {
         this.dispatcher = dispatcher;
         this.clearDismissible = clearDismissible;
-        this.toggleGlance = toggleGlance;
         hookCallback = OnLowLevelKeyboard;
 
         CreateHandle(new System.Windows.Forms.CreateParams
@@ -47,13 +44,14 @@ internal sealed class GlobalHotkeyCoordinator :
             Caption = "HS2 crystal overlay hotkeys",
         });
 
-        clearRegistered = NativeMethods.RegisterHotKey(
+        var clearRegistered = NativeMethods.RegisterHotKey(
             Handle,
             ClearHotkeyId,
             ModWin | ModNoRepeat,
             KeyF1);
         if (clearRegistered)
         {
+            registered[ClearHotkeyId] = clearDismissible;
             RuntimeLog.Write("Global hotkey Win+F1 registered normally.");
         }
         else
@@ -85,33 +83,35 @@ internal sealed class GlobalHotkeyCoordinator :
             }
         }
 
-        glanceRegistered = NativeMethods.RegisterHotKey(
-            Handle,
-            GlanceHotkeyId,
-            ModWin | ModNoRepeat,
-            KeyF2);
-        RuntimeLog.Write(
-            glanceRegistered
-                ? "Global hotkey Win+F2 registered."
-                : $"Global hotkey Win+F2 unavailable: {Marshal.GetLastWin32Error()}.");
+        RegisterFunctionKey(2, toggleGlance);
+        RegisterFunctionKey(3, showQuestions);
+        RegisterFunctionKey(4, reviewNotifications);
+    }
+
+    private void RegisterFunctionKey(int number, Action action)
+    {
+        var id = ClearHotkeyId + number - 1;
+        var key = KeyF1 + (uint)(number - 1);
+        if (NativeMethods.RegisterHotKey(Handle, id, ModWin | ModNoRepeat, key))
+        {
+            registered[id] = action;
+            RuntimeLog.Write($"Global hotkey Win+F{number} registered.");
+        }
+        else
+        {
+            RuntimeLog.Write(
+                $"Global hotkey Win+F{number} unavailable: {Marshal.GetLastWin32Error()}.");
+        }
     }
 
     protected override void WndProc(
         ref System.Windows.Forms.Message message)
     {
-        if (message.Msg == WmHotkey)
+        if (message.Msg == WmHotkey &&
+            registered.TryGetValue(message.WParam.ToInt32(), out var action))
         {
-            if (message.WParam.ToInt32() == ClearHotkeyId)
-            {
-                clearDismissible();
-                return;
-            }
-
-            if (message.WParam.ToInt32() == GlanceHotkeyId)
-            {
-                toggleGlance();
-                return;
-            }
+            action();
+            return;
         }
 
         base.WndProc(ref message);
@@ -194,14 +194,9 @@ internal sealed class GlobalHotkeyCoordinator :
         }
 
         disposed = true;
-        if (clearRegistered)
+        foreach (var id in registered.Keys)
         {
-            _ = NativeMethods.UnregisterHotKey(Handle, ClearHotkeyId);
-        }
-
-        if (glanceRegistered)
-        {
-            _ = NativeMethods.UnregisterHotKey(Handle, GlanceHotkeyId);
+            _ = NativeMethods.UnregisterHotKey(Handle, id);
         }
 
         if (keyboardHook != 0)

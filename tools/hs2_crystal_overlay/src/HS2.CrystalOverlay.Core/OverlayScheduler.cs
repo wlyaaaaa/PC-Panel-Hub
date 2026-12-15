@@ -21,6 +21,16 @@ public sealed class OverlayScheduler
         new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PhoneDeduplicationState> recentPhoneNotifications = [];
     private readonly List<DismissalSuppressionState> dismissalSuppressions = [];
+    private static readonly TimeSpan ReviewDuration = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan QuestionPageDuration = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan HistoryDuration = TimeSpan.FromMinutes(5);
+    private readonly List<OverlayItem> history = [];
+    private readonly Dictionary<string, OverlayItem> review = [];
+    private DateTimeOffset reviewUntil;
+    private readonly List<OverlayItem> questions = [];
+    private DateTimeOffset nextQuestionPage;
+    private int questionOffset;
+    private int visibleQuestionCount;
     private long nextPublishSequence;
 
     public bool Publish(OverlayRequest request, DateTimeOffset now)
@@ -30,6 +40,7 @@ public sealed class OverlayScheduler
 
         if (!request.IsActive)
         {
+            ForgetNotification(request.EventId);
             RemoveItem(request.EventId);
             return true;
         }
@@ -106,6 +117,15 @@ public sealed class OverlayScheduler
         }
 
         RecordDeduplication(request, policy, now);
+        if (request.Kind == OverlayKind.PhoneNotification)
+        {
+            var posted = request.PostedAt ?? items[request.EventId].PublishedAt;
+            var entry = items[request.EventId] with { PublishedAt = posted };
+            history.RemoveAll(item => item.Request.EventId == request.EventId);
+            history.Add(entry);
+            if (review.ContainsKey(request.EventId)) review[request.EventId] = WithTime(entry);
+        }
+
         if (IsStackedNotification(policy))
         {
             RetainLatestNotifications();
@@ -114,16 +134,96 @@ public sealed class OverlayScheduler
         return true;
     }
 
+    // Project the original events into the frame. Republish would reset the
+    // 60-second visible timer, evict live cards and run deduplication again.
+    public void ReviewNotifications(DateTimeOffset now)
+    {
+        RemoveExpired(now);
+        review.Clear();
+        foreach (var item in history.OrderByDescending(item => item.PublishedAt)
+                     .ThenByDescending(item => item.PublishSequence)
+                     .Take(VisibleCardSelector.MaximumRetainedPhoneNotifications))
+        {
+            review.Add(item.Request.EventId, WithTime(item));
+        }
+        reviewUntil = now + ReviewDuration;
+    }
+
+    private static OverlayItem WithTime(OverlayItem item) => item with
+    {
+        Request = item.Request with
+        {
+            Visual = (item.Request.Visual ?? new OverlayVisualData()) with
+            {
+                Meta = GlanceClock.FormatChinaTime(item.PublishedAt),
+            },
+        },
+    };
+
+    private void ForgetNotification(string eventId)
+    {
+        history.RemoveAll(item => item.Request.EventId == eventId);
+        review.Remove(eventId);
+    }
+
+    public void UpdateQuestions(
+        IReadOnlyList<AiPendingQuestion> current, bool requested, DateTimeOffset now)
+    {
+        UpdateVisibleTimers(now);
+        RemoveExpired(now);
+        if (requested && current.Count > 0) review.Clear();
+        var previous = questions.ToDictionary(item => item.Request.EventId);
+        var firstPage = previous.Count == 0;
+        questions.Clear();
+        foreach (var question in current)
+        {
+            var id = "ai:" + question.Id;
+            previous.Remove(id, out var old);
+            // Automatic reminders earn only time on screen. Manual lookup
+            // closes after 15 seconds even when several pages are pending.
+            if (question.IsNew) visibleTimers[id] = new VisibleTimerState(ReviewDuration, now);
+            var manualUntil = requested ? now + ReviewDuration : old?.ExpiresAt;
+            if (!(manualUntil > now) && !visibleTimers.ContainsKey(id)) continue;
+
+            var request = OverlayRequest.Active(id, OverlayKind.AiPending,
+                OverlaySource.System, question.Title, question.Detail);
+            questions.Add(new OverlayItem(request, OverlayPolicies.For(request.Kind), now, manualUntil));
+        }
+        foreach (var answered in previous.Keys) visibleTimers.Remove(answered);
+
+        if (current.Any(item => item.IsNew) || firstPage)
+        {
+            questionOffset = 0;
+            nextQuestionPage = now + QuestionPageDuration;
+        }
+        else if (requested)
+        {
+            AdvanceQuestions(now);
+        }
+    }
+
+    private void AdvanceQuestions(DateTimeOffset now)
+    {
+        if (visibleQuestionCount > 0 && visibleQuestionCount < questions.Count)
+            questionOffset = (questionOffset + visibleQuestionCount) % questions.Count;
+        nextQuestionPage = now + QuestionPageDuration;
+    }
+
     public int ClearDismissible(DateTimeOffset now)
     {
         UpdateVisibleTimers(now);
         RemoveExpired(now);
 
+        history.RemoveAll(item => review.ContainsKey(item.Request.EventId));
+        review.Clear();
+        foreach (var question in questions) visibleTimers.Remove(question.Request.EventId);
+        questions.Clear();
         var dismissible = items.Values
             .Where(item => IsDismissible(item.Request.Kind))
             .ToArray();
         foreach (var item in dismissible)
         {
+            ForgetNotification(item.Request.EventId);
             dismissalSuppressions.Add(new(
                 item.Request,
                 DismissalSuppressionExpiry(item, now)));
@@ -164,6 +264,7 @@ public sealed class OverlayScheduler
         UpdateVisibleTimers(now);
         RemoveExpired(now);
 
+        if (questions.Count > 0 && now >= nextQuestionPage) AdvanceQuestions(now);
         var ordered = OrderedItems();
         var direct = ordered
             .Where(item => item.Policy.VisualTier == OverlayVisualTier.Direct)
@@ -174,7 +275,9 @@ public sealed class OverlayScheduler
         var selected = VisibleCardSelector.Select(
             cardCandidates,
             maxVisibleCards,
-            maxVisibleNotifications);
+            maxVisibleNotifications,
+            reviewingNotifications: review.Count > 0);
+        visibleQuestionCount = selected.Count(item => item.Request.Kind == OverlayKind.AiPending);
         SetVisibleTimerSelection(
             selected.Select(item => item.Request.EventId),
             now);
@@ -196,6 +299,12 @@ public sealed class OverlayScheduler
     }
 
     private OverlayItem[] OrderedItems() => items.Values
+        .Where(item => !review.ContainsKey(item.Request.EventId))
+        .Select(item => review.Count > 0 && item.Request.Kind == OverlayKind.PhoneNotification &&
+            item.Request.PostedAt is { } posted ? item with { PublishedAt = posted } : item)
+        .Concat(review.Values)
+        .Concat(questions.Skip(questionOffset))
+        .Concat(questions.Take(questionOffset))
         .OrderByDescending(item => item.Policy.Priority)
         .ThenByDescending(item => item.PublishedAt)
         .ThenByDescending(item => item.PublishSequence)
@@ -265,6 +374,13 @@ public sealed class OverlayScheduler
 
     private void RemoveExpired(DateTimeOffset now)
     {
+        if (now >= reviewUntil) review.Clear();
+        history.RemoveAll(item =>
+        {
+            if (now - item.PublishedAt < HistoryDuration) return false;
+            review.Remove(item.Request.EventId);
+            return true;
+        });
         foreach (var eventId in items
                      .Where(pair =>
                          pair.Value.Request.ValidUntil <= now ||
@@ -287,6 +403,10 @@ public sealed class OverlayScheduler
         {
             RemoveItem(eventId);
         }
+
+        questions.RemoveAll(item =>
+            !(item.ExpiresAt > now) && !visibleTimers.ContainsKey(item.Request.EventId));
+        if (questionOffset >= questions.Count) questionOffset = 0;
 
         foreach (var eventId in items
                      .Where(pair =>

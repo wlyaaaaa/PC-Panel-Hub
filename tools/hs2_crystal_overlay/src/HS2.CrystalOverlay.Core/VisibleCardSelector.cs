@@ -8,7 +8,8 @@ public static class VisibleCardSelector
     public static IReadOnlyList<OverlayItem> Select(
         IReadOnlyList<OverlayItem> orderedCandidates,
         int capacity = MaximumVisibleCards,
-        int notificationCapacity = MaximumRetainedPhoneNotifications)
+        int notificationCapacity = MaximumRetainedPhoneNotifications,
+        bool reviewingNotifications = false)
     {
         ArgumentNullException.ThrowIfNull(orderedCandidates);
         ArgumentOutOfRangeException.ThrowIfNegative(capacity);
@@ -35,7 +36,7 @@ public static class VisibleCardSelector
         var latestNotification = notifications.FirstOrDefault();
         var selected = new HashSet<string>(StringComparer.Ordinal);
 
-        if (latestNotification is not null)
+        if (!reviewingNotifications && latestNotification is not null)
         {
             selected.Add(latestNotification.Item.Request.EventId);
         }
@@ -47,15 +48,15 @@ public static class VisibleCardSelector
             .ThenBy(candidate => candidate.Index);
         AddUntilFull(protectedCards, selected, effectiveCapacity);
 
+        // Manual review uses the free places before other transient cards,
+        // without displacing an active call or interrupting a transfer.
+        if (reviewingNotifications) AddUntilFull(notifications, selected, effectiveCapacity);
         AddUntilFull(
             indexed.Where(candidate =>
                 !IsStackedNotification(candidate.Item)),
             selected,
             effectiveCapacity);
-        AddUntilFull(
-            notifications.Skip(latestNotification is null ? 0 : 1),
-            selected,
-            effectiveCapacity);
+        if (!reviewingNotifications) AddUntilFull(notifications.Skip(1), selected, effectiveCapacity);
 
         return indexed
             .Where(candidate => selected.Contains(

@@ -18,6 +18,7 @@ import metrics_agent
 
 REQUIRED_SNAPSHOT_KEYS = {
     "schema_version",
+    "palette",
     "timestamp_unix_ms",
     "sequence",
     "time",

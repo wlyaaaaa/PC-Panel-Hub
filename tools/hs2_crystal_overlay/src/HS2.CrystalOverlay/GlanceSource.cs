@@ -10,7 +10,8 @@ internal sealed class GlanceSourceCoordinator : IDisposable
 
     private readonly IOverlayPublisher publisher;
     private readonly Timer refreshTimer;
-    private volatile bool visible;
+    private readonly object sync = new();
+    private bool visible;
     private bool disposed;
 
     internal GlanceSourceCoordinator(IOverlayPublisher publisher)
@@ -31,42 +32,34 @@ internal sealed class GlanceSourceCoordinator : IDisposable
 
     internal void Toggle()
     {
-        if (disposed)
+        lock (sync)
         {
-            return;
-        }
+            if (disposed) return;
+            visible = !visible;
+            WriteVisibilitySetting(visible);
+            if (visible)
+            {
+                RefreshCore();
+                return;
+            }
 
-        visible = !visible;
-        WriteVisibilitySetting(visible);
-        if (visible)
-        {
-            Refresh();
-            return;
+            refreshTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _ = publisher.Publish(OverlayRequest.End(
+                "glance", OverlayKind.Glance, OverlaySource.System));
         }
-
-        refreshTimer.Change(
-            Timeout.InfiniteTimeSpan,
-            Timeout.InfiniteTimeSpan);
-        _ = publisher.Publish(OverlayRequest.End(
-            "glance",
-            OverlayKind.Glance,
-            OverlaySource.System));
     }
 
     internal void Refresh()
     {
-        if (disposed || !visible)
-        {
-            return;
-        }
+        // A minute rollover or unlock must not republish after Win+F2.
+        lock (sync) RefreshCore();
+    }
 
+    private void RefreshCore()
+    {
+        if (disposed || !visible) return;
         try
         {
-            if (!visible)
-            {
-                return;
-            }
-
             var now = DateTimeOffset.UtcNow;
             _ = publisher.Publish(OverlayRequest.Active(
                 "glance",
