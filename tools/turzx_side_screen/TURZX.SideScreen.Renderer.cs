@@ -85,9 +85,9 @@ namespace TURZX.SideScreen
                 Apps(snapshot.TopProcesses);
             }
 
-            // Text coordinates are baselines. Keep the character height when fitting a narrow column.
+            // Text coordinates are baselines. Shrink readings proportionally around their visual center. Only names and prose may be shortened.
             private void Text(string text, float x, float y, int size, Color color, float width = 0,
-                              StringAlignment align = StringAlignment.Near)
+                              StringAlignment align = StringAlignment.Near, bool trim = false)
             {
                 if (String.IsNullOrEmpty(text)) return;
                 FontFamily family = Regex.IsMatch(text, @"[\u2E80-\u9FFF]") ? chinese : latin;
@@ -98,7 +98,7 @@ namespace TURZX.SideScreen
                 {
                     path.AddString(text, family, bold, size, PointF.Empty, format);
                     RectangleF bounds = path.GetBounds();
-                    while (width > 0 && bounds.Width > width * 1.32f && text.Length > 3)
+                    while (trim && width > 0 && bounds.Width > width * 1.32f && text.Length > 3)
                     {
                         int keep = Math.Min(text.Length - 2, (int)(text.Length * width * 1.16f / bounds.Width));
                         text = text.Substring(0, keep).TrimEnd() + "…";
@@ -109,7 +109,9 @@ namespace TURZX.SideScreen
                     float scale = width > 0 && bounds.Width > width ? width / bounds.Width : 1;
                     if (align == StringAlignment.Far) x -= bounds.Right * scale;
                     else if (align == StringAlignment.Center) x -= (bounds.Left + bounds.Width / 2) * scale;
-                    using (Matrix matrix = new Matrix(scale, 0, 0, 1, x, y - ascent))
+                    else if (scale < 1) x -= bounds.Left * scale;
+                    float offset = (1 - scale) * (bounds.Top + bounds.Height / 2);
+                    using (Matrix matrix = new Matrix(scale, 0, 0, scale, x, y - ascent + offset))
                         path.Transform(matrix);
                     g.FillPath(brush, path);
                 }
@@ -164,7 +166,7 @@ namespace TURZX.SideScreen
 
                 var app = s.ForegroundApp ?? new ForegroundAppSnapshot();
                 Text(fps.IsForegroundGame == true ? "前台游戏" : "前台程序", 19, 119, 17, Jade);
-                Text(Safe(app.Name, Safe(app.ProcessName, "--")), 101, 119, 18, Ink, 251);
+                Text(Safe(app.Name, Safe(app.ProcessName, "--")), 101, 119, 18, Ink, 251, trim: true);
                 double? interval = (s.Health == null ? null : s.Health.RefreshIntervalSeconds) ?? time.UpdateIntervalSeconds;
                 Dot(370, 113, 4, Green);
                 Right("刷新 " + Number(interval, "0.#", " 秒"), 460, 119, 17, Muted, 78);
@@ -198,7 +200,7 @@ namespace TURZX.SideScreen
                     Text(metric.Groups[2].Value, 181, 156, 27, Jade, 129);
                 }
                 else
-                    Text(message, 54, 155, 19, Ink, duration.HasValue ? 256 : 406);
+                    Text(message, 54, 155, 19, Ink, duration.HasValue ? 256 : 406, trim: true);
                 if (duration.HasValue)
                     Right("已持续 " + duration.Value + " 秒", 461, 155, 18, Ink, 144);
             }
@@ -346,7 +348,7 @@ namespace TURZX.SideScreen
                     LinearGradientMode.Vertical)) g.FillRectangle(bg, rect);
                 Text(graphics ? "GPU" : "CPU", x + 15, 201, 30, Ink, 57);
                 Right(detail, x + 224, 200, 17, color, 142);
-                Text(model, x + 15, 226, 18, Ink, 209);
+                Text(model, x + 15, 226, 18, Ink, 209, trim: true);
 
                 double? usage = graphics ? gpu.UsagePercent : cpu.UsagePercent;
                 Dial(x + 120, usage, color, Old(stale, "usage_percent"));
@@ -485,25 +487,36 @@ namespace TURZX.SideScreen
                     Text("--", 18, 759, 91, Muted);
                     Text("FPS", 124, 758, 23, Jade);
                     Right(title, 462, 748, 29, Ink, 265);
-                    Text(FpsStatusDetail(fps, status), 18, 805, 20, Muted, 444);
+                    Text(FpsStatusDetail(fps, status), 18, 805, 20, Muted, 444, trim: true);
                     return;
                 }
 
                 string origin = Safe(fps.FrameOrigin, "归属未知").Replace("前台画面", "前台").Replace("后台画面", "后台");
                 string current = Number(fps.Current);
                 if (current.Length > 3)
-                    Center(current, 84, 760, 72, emphasis, 137);
+                {
+                    Center(origin + " FPS", 110, 720, 18, Jade, 183);
+                    Center(current, 110, 762, 49, emphasis, 183);
+                }
                 else
+                {
                     Center(current, 84, 760, 91, emphasis, 133);
-                Center(origin, 179, 726, origin.Length > 2 ? 14 : 18, Muted, 54);
-                Center("FPS", 179, 758, 23, Jade);
+                    Center(origin, 179, 726, origin.Length > 2 ? 14 : 18, Muted, 54);
+                    Center("FPS", 179, 758, 23, Jade);
+                }
                 Center("平均", 244, 720, 18, Muted);
-                Center(Number(fps.Average), 244, 759, 34, Ink, 68);
                 Center("1% 低帧", 321, 720, 18, Muted);
-                Center(Number(fps.Low1Percent), 321, 759, 34, Ink, 69);
                 Center("帧时间", 415, 720, 18, Muted);
+                string average = Number(fps.Average), low = Number(fps.Low1Percent);
+                int digits = Math.Max(average.Length, low.Length);
+                int size = digits <= 3 ? 34 : 116 / digits;
+                int baseline = 747 + (int)Math.Round(size * 0.35);
+                Center(average, 244, baseline, size, Ink, 66);
+                Center(low, 321, baseline, size, Ink, 66);
                 string frameTime = FormatFrameTimeCompact(fps.FrameTimeMs);
-                if (frameTime.EndsWith("ms", StringComparison.Ordinal))
+                if (digits > 3)
+                    Center(frameTime, 415, baseline, size, Ink, 96);
+                else if (frameTime.EndsWith("ms", StringComparison.Ordinal))
                 {
                     Center(frameTime.Substring(0, frameTime.Length - 2), 394, 759, 34, Ink, 62);
                     Text("ms", 429, 758, 20, Ink);
@@ -618,10 +631,10 @@ namespace TURZX.SideScreen
                         g.FillPath(brush, path);
                     }
                     Center(PhysicalDiskVolumes(disk), 45, y + 30, 19, highlight ? Jade : Ink, 52);
-                    Text(PhysicalDiskDisplayName(disk), 84, y + 31, 19, Ink, 288);
+                    Text(PhysicalDiskDisplayName(disk), 84, y + 31, 19, Ink, 288, trim: true);
                     Right(Number(disk.TemperatureCelsius, "0", "°C") + Old(disk.StaleFields, "temperature_celsius"),
                           461, y + 31, 20, Ink, 82);
-                    Text(PhysicalDiskIdentity(disk), 18, y + 58, 17, Muted, 119);
+                    Text(PhysicalDiskIdentity(disk), 18, y + 58, 17, Muted, 119, trim: true);
                     Right(Capacity(disk.CapacityGb ?? disk.TotalGb), 210, y + 58, 17, Muted, 69);
                     Text("已用 " + Number(disk.UsedPercent, "0", "%"), 240, y + 58, 17, Muted, 105);
                     Right("余 " + Capacity(disk.FreeGb), 461, y + 58, 17, Muted, 109);
@@ -664,7 +677,7 @@ namespace TURZX.SideScreen
                 using (var font = new Font(latin, 22, FontStyle.Bold, GraphicsUnit.Pixel))
                     if (g.MeasureString(name, font, 2000, format).Width <= 228)
                     {
-                        Text(name, 18, y, 22, Ink, 192);
+                        Text(name, 18, y, 22, Ink, 192, trim: true);
                         return;
                     }
                 int middle = name.Length / 2, split = middle;
@@ -675,8 +688,8 @@ namespace TURZX.SideScreen
                         best = Math.Abs(i - middle);
                         split = i;
                     }
-                Text(name.Substring(0, split), 18, y - 12, 17, Ink, 192);
-                Text(name.Substring(split), 18, y + 9, 17, Ink, 192);
+                Text(name.Substring(0, split), 18, y - 12, 17, Ink, 192, trim: true);
+                Text(name.Substring(split), 18, y + 9, 17, Ink, 192, trim: true);
             }
         }
 

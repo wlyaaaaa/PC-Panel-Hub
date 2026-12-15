@@ -8,7 +8,7 @@ namespace TURZX.SideScreen
         {
             string port = "COM7";
             string rjcpDllPath = null;
-            int brightness = 170;
+            int brightness = 255;
             bool dryRun = false;
             bool blank = false;
 

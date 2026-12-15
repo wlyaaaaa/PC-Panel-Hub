@@ -106,7 +106,7 @@ explicit 3-second compatibility fallback and is never selected automatically.
 
 | Windows state | LIAN LI HS2 curved OLED | TURZX case panel |
 | --- | --- | --- |
-| Active | 健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，复发或未恢复时留给 AI 判断。 | stream running at the configured brightness (`170` by default) |
+| Active | 屏幕亮度用 L-Connect 的 100%，只调屏幕，不改灯效。健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，复发或未恢复时留给 AI 判断。 | stream running at maximum brightness by default (`255/255`), including after wake and full resynchronization |
 | Suspend | Windows manages secondary display output. In native mode, the watchdog turns off the clock and screen. | the owned stream releases COM and command `123` sets brightness to `0` |
 | Shutdown/restart, including Windows Update restart | Windows manages secondary display output. In native mode, the shutdown script turns off the clock and screen. | System shutdown script primes the serial panel, sets brightness to `0`, overwrites the last image with a black command-200 frame and sets brightness to `0` again |
 | Boot, before logon | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |

@@ -2388,7 +2388,7 @@ foreach ($pattern in @(
     "preserving the requested secondary mode",
     "HS2OverlayRetrySeconds = 30",
     "SetTurzxBrightness.ps1",
-    "ActiveBrightness = 170",
+    "ActiveBrightness = 255",
     "Set-ActiveDisplayState",
     "display power policy=hs2-preserve-current-mode-then-verified-secondary/turzx-brightness-123",
     "StopSideScreenStack.ps1",

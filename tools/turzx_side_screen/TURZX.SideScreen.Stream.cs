@@ -1475,7 +1475,7 @@ namespace TURZX.SideScreen
 
         private static void PrintUsage()
         {
-            Console.WriteLine("TURZX.SideScreen.Stream.exe [--sample] [--dry-run] [--hybrid-refresh] [--diff --allow-unverified-diff] [--frames N] [--interval-ms 3000] [--send-timeout-ms 10000] [--diff-send-timeout-ms 900] [--baseline-brightness 170] [--preview-interval-seconds 45] [--full-resync-every-frames 900] [--max-consecutive-send-failures 1] [--metrics-url URL] [--root TURZX_ROOT] [--port COM7]");
+            Console.WriteLine("TURZX.SideScreen.Stream.exe [--sample] [--dry-run] [--hybrid-refresh] [--diff --allow-unverified-diff] [--frames N] [--interval-ms 3000] [--send-timeout-ms 10000] [--diff-send-timeout-ms 900] [--baseline-brightness 255] [--preview-interval-seconds 45] [--full-resync-every-frames 900] [--max-consecutive-send-failures 1] [--metrics-url URL] [--root TURZX_ROOT] [--port COM7]");
             Console.WriteLine("frames=0 means infinite. --hybrid-refresh keeps a 1Hz command-204 cadence with command-200 baselines at startup, frames 60/120/180, and the configured long-term boundary. Launch scripts default to Hybrid; omit the flag only for the explicit 3-second full-frame compatibility fallback.");
         }
 
@@ -1495,7 +1495,7 @@ namespace TURZX.SideScreen
             public int MaxConsecutiveSendFailures = DefaultMaxConsecutiveSendFailures;
             public int FullResyncEveryFrames = DefaultHybridFullResyncEveryFrames;
             public int PreviewIntervalSeconds = DefaultPreviewIntervalSeconds;
-            public byte BaselineBrightness = 170;
+            public byte BaselineBrightness = 255;
             public string MetricsUrl = DefaultMetricsUrl;
             public string Root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", ".."));
             public string Port = "COM7";

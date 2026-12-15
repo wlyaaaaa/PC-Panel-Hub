@@ -1,7 +1,7 @@
 param(
     [string]$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
     [string]$Port = "",
-    [ValidateRange(0, 255)][int]$Brightness = 170,
+    [ValidateRange(0, 255)][int]$Brightness = 255,
     [switch]$DryRun,
     [switch]$NoBuild
 )
