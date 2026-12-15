@@ -478,7 +478,7 @@ public static class TestStreamCadenceProgram
         public string Failure, Calls = "";
         private int frames;
         public void Prime() { Visit("prime"); }
-        public void Brightness(byte value) { Visit("brightness"); }
+        public void Brightness(byte value) { Visit(value == 0 ? "brightness" : "restore" + value); }
         public void Full(byte[] data, int length, bool flag) { Visit("full" + (++frames)); }
         public void Close() { throw new Exception("terminal fault entered vendor Close"); }
         private void Visit(string step)
@@ -524,7 +524,7 @@ public static class TestStreamCadenceProgram
             Equal("only ordinary joined failures keep the process-local reopen", index == 1, session.CanReopenAfterFailure);
             Contains("full write identifies actual step " + index, "phase=" + phases[index] + " ", message);
             if (ok)
-                Equal("full baseline write order and duplicate count remain intact", "prime,brightness,full1,full2,", writer.Calls);
+                Equal("startup replaces stale frame before restoring brightness", "prime,brightness,full1,restore40,full2,", writer.Calls);
             else if (index < 2)
             {
                 StartsWith("existing full error prefix remains recognizable", "FULL EXCEPTION - IOException: Device Error;", message);

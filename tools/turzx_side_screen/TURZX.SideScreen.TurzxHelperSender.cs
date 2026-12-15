@@ -715,15 +715,14 @@ namespace TURZX.SideScreen
                             throw new MissingMethodException(_driver.GetType().FullName, "\u931D(byte)");
                         }
 
-                        // Match the vendor's 8.8-inch baseline lifecycle: raw
-                        // 0x2C priming, brightness restore, then duplicate full
-                        // command-200 frames before starting command 204.
+                        // A reset can leave an old frame in panel RAM. Only the
+                        // startup pair needs a dark first write, never periodic sync.
                         SetSendPhase("full-prime");
                         _prime.Invoke(_serial, null);
                         SetSendPhase("full-prime-settle");
                         Thread.Sleep(10);
                         SetSendPhase("full-brightness");
-                        _setBrightness.Invoke(_driver, new object[] { brightness });
+                        _setBrightness.Invoke(_driver, new object[] { repeatCount > 1 ? (byte)0 : brightness });
                         SetSendPhase("full-brightness-settle");
                         Thread.Sleep(100);
                     }
@@ -732,6 +731,11 @@ namespace TURZX.SideScreen
                     {
                         SetSendPhase("full-frame-" + (repeat + 1));
                         _sendFull.Invoke(_driver, new object[] { frameData, frameData.Length, false });
+                        if (primeBaseline && repeat == 0 && repeatCount > 1)
+                        {
+                            SetSendPhase("full-brightness-restore");
+                            _setBrightness.Invoke(_driver, new object[] { brightness });
+                        }
                         if (repeat + 1 < repeatCount && repeatDelayMs > 0)
                         {
                             SetSendPhase("full-repeat-delay");

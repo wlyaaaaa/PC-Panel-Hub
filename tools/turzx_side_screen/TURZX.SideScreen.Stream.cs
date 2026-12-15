@@ -752,7 +752,7 @@ namespace TURZX.SideScreen
         private static int ResolveFullBaselineRepeatCount(bool hybridRefresh, bool hasPreviousFrame)
         {
             // Keep the vendor-shaped duplicate baseline at process startup,
-            // where the panel has no prior framebuffer. A periodic recovery
+            // when panel memory may still hold an old frame. A periodic recovery
             // already reopens and primes the serial session, so one verified
             // command-200 frame is enough to re-establish the full baseline
             // without freezing the 1 Hz clock for a second full transfer.
