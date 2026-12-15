@@ -1072,7 +1072,8 @@ function Set-HeartbeatFixture {
     $record = $Value | ConvertFrom-Json
     $record | Add-Member NoteProperty port $Port
     $record | Add-Member NoteProperty utc ([DateTime]::UtcNow.ToString('o'))
-    $record | ConvertTo-Json -Compress | Set-Content -LiteralPath $LiteralPath -Encoding $Encoding
+    # Write and close one stream before the next deliberate sharing-conflict check.
+    [IO.File]::WriteAllText($LiteralPath, ($record | ConvertTo-Json -Compress), [Text.Encoding]::$Encoding)
 }
 try {
     Set-HeartbeatFixture -LiteralPath $slotBHeartbeat -Value '{"frame":41,"status":"ok","error":null,"transport_mode":"verified_full_200","send_attempted":true,"send_ms":2300,"elapsed_ms":2400,"period_ms":3000}' -Encoding UTF8
