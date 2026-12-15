@@ -28,7 +28,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import urllib.request
 import warnings
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from panel_live import publish_live
+from panel_live import project_readings, publish_live
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -611,8 +611,34 @@ class _PanelHistory(threading.local):
 
 
 def _publish_snapshot_files(snapshot: dict[str, Any]) -> None:
-    _maybe_write_data_trust_log(snapshot)
-    publish_live(snapshot)
+    # Both live files count the renderer's old-value labels. The sampler's trust
+    # and scores still describe source reuse, including the short LHM grace period.
+    hardware = {"usage_percent", "temperature_celsius", "power_watts", "core_voltage"}
+    visible = {
+        "cpu": hardware | {"clock_ghz"},
+        "gpu": hardware | {"core_clock_ghz", "memory_clock_ghz"},
+        "memory": {"used_percent", "vram_usage_percent", "motherboard_temperature_celsius",
+                   "module_temperatures_celsius"},
+    }
+    stale = {name for name, fields in visible.items() if fields.intersection(snapshot[name].get("stale_fields", ()))}
+    stale.update(name for name in ("weather", "fps") if snapshot[name].get("status") == "stale")
+    if snapshot["network"].get("latency_status") == "stale":
+        stale.add("network")
+    if any({"temperature_celsius", "activity_percent"}.intersection(d.get("stale_fields", ()))
+           for d in snapshot["physical_disks"][:4]):
+        stale.add("disks")
+
+    trust = snapshot["trust"]
+    items = [dict(item) for item in trust["items"]]
+    for item in items:
+        if item["component"] in stale:
+            item["status"] = "stale"
+        elif item["status"] == "stale":
+            item["status"] = "missing" if item["score"] < 50 else "warn" if item["missing_count"] or item["fallback"] else "ok"
+    published = dict(snapshot, trust=dict(trust, items=items, stale_count=len(stale)))
+    published["trust"]["metrics"] = project_readings(published)
+    _maybe_write_data_trust_log(published)
+    publish_live(published)
 
 
 def build_trust_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -965,6 +991,8 @@ def write_data_trust_log(
         "stale_count": trust.get("stale_count"),
         "items": trust.get("items", []),
     }
+    if "metrics" in trust:
+        payload["metrics"] = trust["metrics"]
     encoded = (
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     ).encode("utf-8")
@@ -1034,6 +1062,8 @@ def _maybe_write_data_trust_log(snapshot: dict[str, Any]) -> None:
     if not isinstance(trust, dict):
         return
     key = f"{trust.get('level')}:{trust.get('score')}:{trust.get('worst_component')}:{trust.get('missing_count')}:{trust.get('fallback_count')}"
+    key += str([(item["component"], item["status"], item["missing_count"]) for item in trust["items"]])
+    key += str(trust.get("metrics"))
     now = time.monotonic()
     with _data_trust_log_lock:
         if _data_trust_last_log_key == key and now - _data_trust_last_logged_at < DATA_TRUST_LOG_INTERVAL_SECONDS:
@@ -1076,7 +1106,7 @@ def read_weather_snapshot() -> dict[str, Any]:
             return dict(_weather_cache_value)
 
         _start_weather_refresh_locked(city, location, cache_key)
-        if cache_matches:
+        if cache_matches and _weather_cache_value.get("source") != "fallback":
             stale = dict(_weather_cache_value or {})
             if stale.get("source") == "weather_shim":
                 stale["source"] = "weather_shim_stale"
@@ -1110,7 +1140,7 @@ def _refresh_weather_cache(city: str | None, location: str, cache_key: str) -> N
     query = urlencode({"location": location, "lang": "zh"})
     url = f"{WEATHER_SHIM_BASE_URL}/v7/weather/now?{query}"
     try:
-        payload = _fetch_json(url, timeout=4.0)
+        payload = _fetch_json(url, timeout=22.0)  # The shim can make two sequential 10 s requests.
         snapshot = _weather_from_qweather_payload(city, payload)
         succeeded = snapshot.get("source") == "weather_shim"
     except Exception:
@@ -1119,7 +1149,8 @@ def _refresh_weather_cache(city: str | None, location: str, cache_key: str) -> N
 
     completed_at = time.monotonic()
     with _weather_cache_lock:
-        if succeeded or _weather_cache_value is None or _weather_cache_key != cache_key:
+        if (succeeded or _weather_cache_value is None or _weather_cache_key != cache_key
+                or _weather_cache_value.get("source") == "fallback"):
             _weather_cache_value = dict(snapshot)
             _weather_cache_key = cache_key
         else:
@@ -1162,6 +1193,8 @@ def _weather_from_qweather_payload(city: str | None, payload: dict[str, Any]) ->
     condition = _empty_to_none(now.get("text"))
     humidity = _round_float_or_none(now.get("humidity"))
     aqi = _round_float_or_none(now.get("aqi"))
+    if temp is None and condition is None and humidity is None and aqi is None:
+        return _fallback_weather_snapshot(city)
     wind_dir = _empty_to_none(now.get("windDir"))
     wind_scale = _empty_to_none(now.get("windScale"))
     wind_text = None
