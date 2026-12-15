@@ -39,7 +39,7 @@
     [ValidateRange(15, 600)][int]$WallpaperDisplayStabilitySeconds = 30,
     [ValidateRange(300, 7200)][int]$WallpaperRenderRebindCooldownSeconds = 900,
     [ValidateRange(250, 10000)][int]$WallpaperRenderRebindGapMilliseconds = 1500,
-    [ValidateRange(0, 255)][int]$ActiveBrightness = 170,
+    [ValidateRange(0, 255)][int]$ActiveBrightness = 255,
     [ValidateRange(1, 65535)][int]$LConnectServicePort = 11021,
     [switch]$HybridRefresh,
     [switch]$NoWindowPreservationPolicy,
