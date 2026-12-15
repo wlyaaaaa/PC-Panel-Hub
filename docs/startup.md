@@ -106,10 +106,12 @@ explicit 3-second compatibility fallback and is never selected automatically.
 
 | Windows state | LIAN LI HS2 curved OLED | TURZX case panel |
 | --- | --- | --- |
-| Active | 屏幕亮度用 L-Connect 的 100%，只调屏幕，不改灯效。健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，复发或未恢复时留给 AI 判断。 | stream running at maximum brightness by default (`255/255`), including after wake and full resynchronization |
+| Active | Windows 副屏用联力 USB 显示驱动的 100% 亮度，原生模式用 L-Connect 的 100%。健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，复发或未恢复时留给 AI 判断。 | stream running at maximum brightness by default (`255/255`), including after wake and full resynchronization |
 | Suspend | Windows manages secondary display output. In native mode, the watchdog turns off the clock and screen. | the owned stream releases COM and command `123` sets brightness to `0` |
 | Shutdown/restart, including Windows Update restart | Windows manages secondary display output. In native mode, the shutdown script turns off the clock and screen. | System shutdown script primes the serial panel, sets brightness to `0`, overwrites the last image with a black command-200 frame and sets brightness to `0` again |
 | Boot, before logon | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |
+
+核对启动和唤醒亮度时，机箱屏看当次守护日志的 `activeBrightness=255`、写屏参数 `--baseline-brightness 255` 和首次全帧发送结果。登录和唤醒都由同一个守护启动写屏。水冷屏在 Windows 副屏模式下看当前 AD23 显示设备的「扩展显示设置 → 亮度（Backlight）」及该设备 `Device Parameters\lianli_display_driver` 下持久保存的 `BACKLIGHT_VALUE`，上限为 100。L-Connect 的 `GetScreenBrightness` 只返回配置值，副屏模式不接受 `SetScreenBrightness`，不要为调亮度切换显示模式。以上是设置和驱动层面的检查，不能代替整机重启、睡眠唤醒实测。
 
 The ordinary-window preservation policies run independently of secondary-mode activation and overlay-process readiness once the display identities are unambiguous. Ordinary windows follow the active physical desktop, falling back to the virtual desktop when the physical display disconnects. The guard corrects stranded windows and saved restore positions without waiting for streaming to stop. Empty snapshots are safe no-ops. Native Bubbles, Emerald Veil backgrounds, physical blackout layers, instrument overlays, Wallpaper Engine and the shell are not ordinary windows and must not be moved or minimized by either VDD return or the HS2 guard. The policies preserve ordinary apps without changing display topology. The existing watchdog loads the shared policy at startup; a deployed policy revision uses one controlled restart through the existing startup entry, not an extra guard or periodic script reloader.
 
