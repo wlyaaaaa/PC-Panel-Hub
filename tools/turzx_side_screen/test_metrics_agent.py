@@ -658,11 +658,13 @@ class MetricsAgentTests(unittest.TestCase):
                 "write_bytes_per_second",
                 "activity_percent",
                 "temperature_celsius",
+                "stale_fields",
                 "source",
                 "status",
             },
             set(disks[0]),
         )
+        self.assertEqual([], disks[0]["stale_fields"])
         self.assertEqual(58.0, disks[0]["temperature_celsius"])
         self.assertEqual(4.5, disks[0]["activity_percent"])
         self.assertEqual("win32_cim+psutil+lhm", disks[0]["source"])
