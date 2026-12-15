@@ -92,8 +92,10 @@ Stack-stop diagnostics record the worker PID and elapsed time around policy
 loading, process discovery and exit checks to locate a total stop timeout.
 The stop path avoids runtime compilation and retains completion checks through the built-in .NET process API.
 
-Installed Hybrid startup follows the vendor 8.8-inch lifecycle: raw `0x2C` priming,
-brightness restore, then two identical command-200 baselines before command 204 begins.
+Hybrid startup primes with `0x2C`, sets brightness to zero and sends the first
+command-200 frame before restoring the configured brightness and repeating that frame.
+This prevents relighting stale panel memory even if the previous shutdown did not run.
+Periodic single-frame resynchronization keeps the display lit.
 Frames 60, 120, and 180 repeat a single complete command-200 baseline on a rebuilt
 session to recover a panel that missed the restarted host session. After that warmup,
 every 900-frame boundary (about 15 minutes) performs the same bounded recovery. The
@@ -109,7 +111,7 @@ explicit 3-second compatibility fallback and is never selected automatically.
 | Active | Windows 副屏用联力 USB 显示驱动的 100% 亮度，原生模式用 L-Connect 的 100%。健康的 `17104897` 原位验证，`17104896` 稳定 30 秒后尝试提升。已绑定显示接口 Code 10 符合条件时先尝试一次回原生，复发或未恢复时留给 AI 判断。 | stream running at maximum brightness by default (`255/255`), including after wake and full resynchronization |
 | Suspend | Windows manages secondary display output. In native mode, the watchdog turns off the clock and screen. | the owned stream releases COM and command `123` sets brightness to `0` |
 | Shutdown/restart, including Windows Update restart | Windows manages secondary display output. In native mode, the shutdown script turns off the clock and screen. | System shutdown script primes the serial panel, sets brightness to `0`, overwrites the last image with a black command-200 frame and sets brightness to `0` again |
-| Boot, before logon | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |
+| Boot, when Windows takes control | managed at normal watchdog startup | System startup script sets brightness to `0` to hide the previous frame |
 
 核对启动和唤醒亮度时，机箱屏看当次守护日志的 `activeBrightness=255`、写屏参数 `--baseline-brightness 255` 和首次全帧发送结果。登录和唤醒都由同一个守护启动写屏。水冷屏在 Windows 副屏模式下看当前 AD23 显示设备的「扩展显示设置 → 亮度（Backlight）」及该设备 `Device Parameters\lianli_display_driver` 下持久保存的 `BACKLIGHT_VALUE`，上限为 100。L-Connect 的 `GetScreenBrightness` 只返回配置值，副屏模式不接受 `SetScreenBrightness`，不要为调亮度切换显示模式。以上是设置和驱动层面的检查，不能代替整机重启、睡眠唤醒实测。
 
