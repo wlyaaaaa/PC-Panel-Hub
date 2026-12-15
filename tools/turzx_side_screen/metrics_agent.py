@@ -486,12 +486,16 @@ def _assemble_snapshot(
     game_reading = _align_displayed_fps(fps, snapshot["foreground_app"])
     _update_game_average(fps, game_reading)
     _frame_history(fps, frames, now_dt)
-    fps_status = fps.get("status")
+    # The overlay can supply live FPS even when the separate frame-time read failed.
+    # A focus change or waiting for a frame still follows the aligned display status.
+    original = values.get("fps", {})
+    fps_health = original if original.get("status") == "error" else fps
+    fps_status = fps_health.get("status")
     if "fps" in values and fps_status in {"stale", "error", "waiting_frames"}:
         errors.append(
             {
                 "component": "fps",
-                "error": str(fps.get("detail") or fps_status),
+                "error": str(fps_health.get("detail") or fps_status),
             }
         )
     snapshot["health"]["errors"] = errors
