@@ -19,6 +19,11 @@ public partial class App : Application
     private NetworkSourceCoordinator? deviceNetwork;
     private PhoneNotificationSourceCoordinator? phoneNotifications;
     private GlobalHotkeyCoordinator? hotkeys;
+    private readonly AiPendingSource pending = new();
+    private DispatcherTimer? pendingTimer;
+    private bool readingQuestions;
+    private bool requestedQuestions;
+    private bool readFailed;
     private bool runtimeDisposed;
 
     public App()
@@ -61,8 +66,26 @@ public partial class App : Application
         glance = new GlanceSourceCoordinator(controller);
         hotkeys = new GlobalHotkeyCoordinator(
             window.DispatcherQueue,
-            controller.ClearDismissible,
-            glance.Toggle);
+            () =>
+            {
+                requestedQuestions = false;
+                controller.ClearDismissible();
+            },
+            glance.Toggle,
+            () =>
+            {
+                requestedQuestions = true;
+                RefreshQuestions();
+            },
+            () =>
+            {
+                requestedQuestions = false;
+                controller.ReviewNotifications();
+            });
+        pendingTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        pendingTimer.Tick += (_, _) => RefreshQuestions();
+        pendingTimer.Start();
+        RefreshQuestions();
         media = new MediaSessionSource(controller);
         steamGames = new SteamGameSourceCoordinator(controller);
         audioDevices = new AudioDeviceSourceCoordinator(controller);
@@ -75,6 +98,28 @@ public partial class App : Application
         }
     }
 
+    private async void RefreshQuestions()
+    {
+        if (readingQuestions || runtimeDisposed) return;
+        readingQuestions = true;
+        IReadOnlyList<AiPendingQuestion> questions;
+        try
+        {
+            questions = await Task.Run(pending.Read);
+            readFailed = false;
+        }
+        catch (Exception exception)
+        {
+            if (!readFailed) RuntimeLog.Write($"Pending questions unavailable: {exception.GetType().Name}");
+            readFailed = true;
+            questions = [];
+        }
+
+        readingQuestions = false;
+        if (!runtimeDisposed) controller?.UpdateQuestions(questions, requestedQuestions);
+        requestedQuestions = false;
+    }
+
     private void DisposeRuntime()
     {
         if (runtimeDisposed)
@@ -83,6 +128,7 @@ public partial class App : Application
         }
 
         runtimeDisposed = true;
+        pendingTimer?.Stop();
         hotkeys?.Dispose();
         phoneNotifications?.Dispose();
         deviceNetwork?.Dispose();

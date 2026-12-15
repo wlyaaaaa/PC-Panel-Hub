@@ -323,7 +323,7 @@ public sealed class PhoneNotificationSnapshotReconciler
                     ? "手机动态 / LIVE"
                     : "手机通知 / PHONE",
                 Subtitle: item.AppName,
-                AccentHex: "#70F0B2"));
+                AccentHex: "#70F0B2")) with { PostedAt = item.CreationTime };
     }
 
     private const string VerificationCodeEventId =

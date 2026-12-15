@@ -48,6 +48,8 @@ public static class OverlayPolicies
                 VerificationCode),
             [OverlayKind.PhoneCall] = Active(
                 OverlayVisualTier.Emphasis, 950, Critical),
+            [OverlayKind.AiPending] = Active(
+                OverlayVisualTier.Crystal, 875, Normal),
             [OverlayKind.PhoneTransfer] = Active(
                 OverlayVisualTier.Emphasis, 900, Critical),
         };

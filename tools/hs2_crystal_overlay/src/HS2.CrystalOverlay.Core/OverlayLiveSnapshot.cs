@@ -12,6 +12,7 @@ public static class OverlayLiveSnapshot
             OverlayKind.Glance => "时钟", OverlayKind.PhoneBattery => "手机电量",
             OverlayKind.MediaActive or OverlayKind.MediaTrackChange => "音乐",
             OverlayKind.GameActive or OverlayKind.GameSummary => "游戏",
+            OverlayKind.AiPending => "AI 待答问题",
             OverlayKind.DeviceOrNetwork => "系统事件", _ => "手机通知"
         }, state_text = "显示中" }).ToArray();
         var music = items.Where(item => item.Request.Kind is OverlayKind.MediaActive or OverlayKind.MediaTrackChange)

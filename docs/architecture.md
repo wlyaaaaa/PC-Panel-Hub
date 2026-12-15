@@ -49,15 +49,29 @@ PC Panel Hub is intentionally split into small local processes:
      `out\data-trust.jsonl` on a separate worker that picks up the latest generation.
 
 3. `top_processes_helper.py`
-   - Samples process CPU/RAM independently every 3 seconds.
-   - Writes `out\top-processes.json`.
-   - Prevents heavy process sampling from blocking the 1s main snapshot loop.
+   - Takes one Windows performance counter sample every three seconds for
+     process CPU time, working set and GPU engine activity. The initial sample
+     establishes the baseline. Collection stays off the one-second display loop.
+   - Aggregates processes by application name. CPU is the share of total CPU
+     capacity. For GPU, activity on each physical engine is combined across
+     those processes and the busiest engine determines the app's percentage.
+   - Writes the top three applications by `(CPU% + GPU%) / 2` to
+     `out\top-processes.json`. Memory is displayed separately and does not
+     affect ranking. Missing counters are not treated as measured zeroes.
 
 4. `TURZX.SideScreen.Stream.exe`
    - Polls metrics in the background with a wall-clock deadline covering headers and
      the complete body. Rendering takes the latest snapshot immediately, showing cached
      values on a failed poll or an unavailable state before the first snapshot.
    - Renders 480x1920 bitmaps with `System.Drawing`.
+   - The double dials show load and temperature with 60-second histories.
+     Each physical disk has its own activity history. Frame time shows the
+     per-second peak of the matching recorded samples, with the highest
+     observation over the same minute. Missing measurements leave gaps.
+   - The status row prioritizes stale or unavailable data. After five
+     continuous seconds it can highlight CPU/GPU temperature (90/85 °C),
+     disk activity (95%), RAM or VRAM (90%), or CPU/GPU load (95%).
+     Load reports duration and does not by itself indicate a fault.
    - Keeps verified command `200` as the conservative 3-second mode.
    - Provides an explicit hybrid candidate for the required 1Hz clock: vendor-shaped
      priming/brightness/two-frame command-200 startup baseline, followed by bounded

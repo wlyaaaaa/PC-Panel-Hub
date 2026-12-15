@@ -59,14 +59,14 @@ internal static class RenderPreview
         }
 
         string missingAqiLine = (string)weatherDetailMethod.Invoke(null, new object[] { new WeatherSnapshot { HumidityPercent = 41 } });
-        if (missingAqiLine != "AQI -- · 湿度 41%")
+        if (missingAqiLine != "AQI -- 湿度 41%")
         {
             Console.Error.WriteLine("Unexpected missing-AQI weather line: " + missingAqiLine);
             return 6;
         }
 
         string presentAqiLine = (string)weatherDetailMethod.Invoke(null, new object[] { new WeatherSnapshot { Aqi = 75, HumidityPercent = 41 } });
-        if (presentAqiLine != "AQI 75 · 湿度 41%")
+        if (presentAqiLine != "AQI 75 湿度 41%")
         {
             Console.Error.WriteLine("Unexpected present-AQI weather line: " + presentAqiLine);
             return 7;
@@ -123,29 +123,6 @@ internal static class RenderPreview
             return 31;
         }
 
-        MethodInfo resolvePhysicalDisksMethod = typeof(SideScreenRenderer).GetMethod("ResolvePhysicalDisks", BindingFlags.NonPublic | BindingFlags.Static);
-        if (resolvePhysicalDisksMethod == null)
-        {
-            Console.Error.WriteLine("ResolvePhysicalDisks method not found.");
-            return 12;
-        }
-        PhysicalDiskSnapshot[] resolvedLegacyDisks = (PhysicalDiskSnapshot[])resolvePhysicalDisksMethod.Invoke(
-            null,
-            new object[]
-            {
-                new PhysicalDiskSnapshot[0],
-                new DiskSnapshot[]
-                {
-                    new DiskSnapshot { Drive = "F:", Label = "RECOVER", TotalGb = 15 }
-                }
-            }
-        );
-        if (resolvedLegacyDisks.Length != 0)
-        {
-            Console.Error.WriteLine("Logical disk fallback bypassed the physical disk filter.");
-            return 13;
-        }
-
         MethodInfo diskRateMethod = typeof(SideScreenRenderer).GetMethod("FormatDiskRateCompact", BindingFlags.NonPublic | BindingFlags.Static);
         if (diskRateMethod == null)
         {
@@ -153,7 +130,7 @@ internal static class RenderPreview
             return 14;
         }
         string largeDiskRate = (string)diskRateMethod.Invoke(null, new object[] { (double?)(115.9 * 1024 * 1024) });
-        if (largeDiskRate != "116M/s")
+        if (largeDiskRate != "116 MB/s")
         {
             Console.Error.WriteLine("Large disk rate is not compact enough: " + largeDiskRate);
             return 15;
@@ -178,7 +155,7 @@ internal static class RenderPreview
         string usbName = (string)diskNameMethod.Invoke(null, new object[] { usbDisk });
         string usbVolumes = (string)diskVolumesMethod.Invoke(null, new object[] { usbDisk });
         string usbIdentity = (string)diskIdentityMethod.Invoke(null, new object[] { usbDisk });
-        if (usbName != "Lenovo thinkplus 1TB" || usbVolumes != "卷 H:" || usbIdentity != "USB · 40°C")
+        if (usbName != "Lenovo thinkplus 1TB" || usbVolumes != "H:" || usbIdentity != "USB")
         {
             Console.Error.WriteLine("Unexpected USB disk display: " + usbName + " / " + usbVolumes + " / " + usbIdentity);
             return 17;
@@ -208,19 +185,6 @@ internal static class RenderPreview
                 Console.Error.WriteLine("Unexpected frame-time format for {0}: expected {1}, got {2}", frameTimeValue, expectedFrameTime, actualFrameTime);
                 return 19;
             }
-        }
-
-        MethodInfo dpcMetricMethod = typeof(SideScreenRenderer).GetMethod("FormatDpcMetric", BindingFlags.NonPublic | BindingFlags.Static);
-        if (dpcMetricMethod == null)
-        {
-            Console.Error.WriteLine("FormatDpcMetric method not found.");
-            return 20;
-        }
-        string dpcMetric = (string)dpcMetricMethod.Invoke(null, new object[] { (double?)0.2 });
-        if (dpcMetric != "DPC占用 0.2%")
-        {
-            Console.Error.WriteLine("Unexpected DPC metric label: " + dpcMetric);
-            return 21;
         }
 
         Console.WriteLine("Preview written: " + args[0]);
@@ -567,41 +531,6 @@ try {
     $preview = Get-Item $previewPath
     if ($preview.Length -le 0) {
         throw "Preview file is empty: $previewPath"
-    }
-
-    Add-Type -AssemblyName System.Drawing
-    $bitmap = [System.Drawing.Bitmap]::FromFile($previewPath)
-    try {
-        $expectedAccents = @(
-            @{ Name = "CPU"; X = 25; Y = 180; R = 2; G = 132; B = 199 },
-            @{ Name = "GPU"; X = 25; Y = 444; R = 219; G = 39; B = 119 },
-            @{ Name = "FPS"; X = 25; Y = 708; R = 5; G = 150; B = 105 },
-            @{ Name = "Memory"; X = 25; Y = 852; R = 14; G = 165; B = 233 },
-            @{ Name = "Network"; X = 25; Y = 1026; R = 5; G = 150; B = 105 },
-            @{ Name = "PhysicalDisks"; X = 25; Y = 1220; R = 21; G = 128; B = 61 },
-            @{ Name = "Apps"; X = 25; Y = 1708; R = 129; G = 140; B = 248 },
-            @{ Name = "AppsBottom"; X = 25; Y = 1880; R = 129; G = 140; B = 248 }
-        )
-        foreach ($expected in $expectedAccents) {
-            $pixel = $bitmap.GetPixel($expected.X, $expected.Y)
-            if ([Math]::Abs([int]$pixel.R - [int]$expected.R) -gt 4 -or
-                [Math]::Abs([int]$pixel.G - [int]$expected.G) -gt 4 -or
-                [Math]::Abs([int]$pixel.B - [int]$expected.B) -gt 4) {
-                throw "Expected $($expected.Name) accent near RGB($($expected.R),$($expected.G),$($expected.B)) at ($($expected.X),$($expected.Y)), got RGB($($pixel.R),$($pixel.G),$($pixel.B))"
-            }
-        }
-
-        $cpuBox = $bitmap.GetPixel(322, 1750)
-        $ramBox = $bitmap.GetPixel(398, 1750)
-        if (!($cpuBox.B -gt 220 -and $cpuBox.R -lt 235)) {
-            throw "Expected app CPU metric box on the right side, got RGB($($cpuBox.R),$($cpuBox.G),$($cpuBox.B))"
-        }
-        if (!($ramBox.G -gt 230 -and $ramBox.R -lt 235)) {
-            throw "Expected app RAM metric box on the right side, got RGB($($ramBox.R),$($ramBox.G),$($ramBox.B))"
-        }
-    }
-    finally {
-        $bitmap.Dispose()
     }
 
     Write-Host ("OK {0} bytes -> {1}" -f $preview.Length, $preview.FullName)

@@ -11,6 +11,11 @@ follow the single present, healthy `USB\VID_0525&PID_A4A7` endpoint.
 Use `-Port` at installation or on a direct launch to pin a specific COM number. For older tasks with an
 obsolete fixed port, reinstall without `-Port` to enable automatic discovery.
 
+Set only `screen.palette` in that local file to `"B"` for bright green
+primary readings (`#00A650`, default), or `"A"` for dark readings. The
+existing sampler picks up changes on the next refresh. The same 480×1920
+layout, charts, rankings and history remain in place. No restart is needed.
+
 The public checkout also needs the local vendor
 `RJCP.SerialPortStream.dll` and either `TURZX.exe` or
 `TURZX.weatherfix.metrics.exe` alongside the repository root.

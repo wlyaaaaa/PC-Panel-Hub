@@ -12,8 +12,8 @@ internal interface IOverlayPublisher
 internal sealed class OverlayController : IOverlayPublisher, IDisposable
 {
     private const int MaximumCardWindows = 6;
-    private static readonly TimeSpan NotificationPaintInterval =
-        TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan ScrollingPaintInterval =
+        TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan ReflowDuration =
         TimeSpan.FromMilliseconds(240);
 
@@ -61,7 +61,7 @@ internal sealed class OverlayController : IOverlayPublisher, IDisposable
         dispatcher = hostWindow.DispatcherQueue;
         timer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(50),
+            Interval = ScrollingPaintInterval,
         };
         timer.Tick += (_, _) => Render();
         timer.Start();
@@ -86,6 +86,18 @@ internal sealed class OverlayController : IOverlayPublisher, IDisposable
         }
 
         return accepted;
+    }
+
+    internal void ReviewNotifications()
+    {
+        lock (sync) scheduler.ReviewNotifications(DateTimeOffset.UtcNow);
+        Render();
+    }
+
+    internal void UpdateQuestions(IReadOnlyList<AiPendingQuestion> questions, bool requested)
+    {
+        lock (sync) scheduler.UpdateQuestions(questions, requested, DateTimeOffset.UtcNow);
+        Render();
     }
 
     internal void ClearDismissible()
@@ -176,29 +188,33 @@ internal sealed class OverlayController : IOverlayPublisher, IDisposable
             .ToArray();
         var deckSignature = string.Join(
             '\u001f',
-            requests.Select(request =>
+            requests.Select((request, index) =>
                 $"{request.EventId}\u001e{request.Kind}\u001e" +
                 $"{request.SortOrder}\u001e{request.WidthPreference}\u001e" +
                 $"{request.PlacementPreference}\u001e" +
-                $"{request.StackOrder}"));
+                $"{request.StackOrder}\u001e{cards[index].Request.GetHashCode()}"));
         var plan = string.Equals(
                 deckSignature,
                 lastDeckSignature,
                 StringComparison.Ordinal) &&
             lastDeckPlan is not null
             ? lastDeckPlan
-            : CompositionPlanner.Plan(display, requests);
+            : CrystalCardWindow.Plan(display, requests, cards);
         lastDeckSignature = deckSignature;
         lastDeckPlan = plan;
         RenderCards(cards, plan.Cards, now);
-        RenderDirect(frame.DirectItems, plan.DirectRegion, now);
+        // Keep accepting battery samples while hidden. The scheduler still
+        // expires them by their original read time before the group returns.
+        var direct = frame.DirectItems.Any(item => item.Request.Kind == OverlayKind.Glance)
+            ? frame.DirectItems : [];
+        RenderDirect(direct, plan.DirectRegion, now);
         if (now - lastLiveSnapshot >= TimeSpan.FromSeconds(1))
         {
             lastLiveSnapshot = now;
             try
             {
                 var path = Path.Combine(Windows.Storage.ApplicationData.Current.LocalFolder.Path, "live.snapshot.json");
-                OverlayLiveSnapshot.Write(path, cards.Where(item => bindings.ContainsKey(item.Request.EventId)).Concat(frame.DirectItems), now);
+                OverlayLiveSnapshot.Write(path, cards.Where(item => bindings.ContainsKey(item.Request.EventId)).Concat(direct), now);
             }
             catch (Exception) { /* Snapshot I/O must not interrupt display updates. */ }
         }
@@ -271,12 +287,8 @@ internal sealed class OverlayController : IOverlayPublisher, IDisposable
             binding.CurrentBounds.Width != target.Width ||
             binding.CurrentBounds.Height != target.Height;
         var animatedPaintDue =
-            (item.Policy.VisualTier ==
-                 OverlayVisualTier.StackedNotification ||
-             item.Request.Kind is
-                 OverlayKind.MediaActive or
-                 OverlayKind.MediaTrackChange) &&
-            now - binding.LastPaintedAt >= NotificationPaintInterval;
+            binding.Window.HasScrollingText &&
+            now - binding.LastPaintedAt >= ScrollingPaintInterval;
 
         if (contentChanged || sizeChanged)
         {
@@ -393,6 +405,7 @@ internal sealed class OverlayController : IOverlayPublisher, IDisposable
             OverlayKind.MediaTrackChange => OverlayCardKind.Media,
             OverlayKind.GameActive or
             OverlayKind.GameSummary => OverlayCardKind.Activity,
+            OverlayKind.AiPending or
             OverlayKind.DeviceOrNetwork => OverlayCardKind.Transient,
             OverlayKind.PhoneVerificationCode =>
                 OverlayCardKind.Verification,
@@ -414,7 +427,7 @@ internal sealed class OverlayController : IOverlayPublisher, IDisposable
                         OverlayVisualTier.StackedNotification
             ? OverlayCardPlacementPreference.BottomStack
             : item.Request.Kind is
-                OverlayKind.PhoneVerificationCode
+                OverlayKind.AiPending or OverlayKind.PhoneVerificationCode
                 ? OverlayCardPlacementPreference.BottomLeft
                 : OverlayCardPlacementPreference.Auto;
         return new OverlayCardLayoutRequest(

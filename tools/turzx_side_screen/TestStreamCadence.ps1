@@ -286,20 +286,20 @@ public static class TestStreamCadenceProgram
         string status;
         Snapshot stale = SideScreenStreamApp.SelectSnapshotAfterFetchFailureForTest(cached, new TimeoutException("synthetic"), out status);
         Equal("fallback preserves cached object", true, Object.ReferenceEquals(cached, stale));
-        Equal("stale warning replaces normal/foreground/update copy", "采集已中断 · 显示上次数据", SideScreenRenderer.SnapshotWarning(status));
+        Equal("stale warning explains the cached readings", "采集已中断 · 显示上次数据", SideScreenRenderer.SnapshotWarning(status));
         using (Bitmap normal = SideScreenRenderer.Render(cached))
         using (Bitmap warning = SideScreenRenderer.Render(stale, status))
         {
-            Equal("stale strip uses amber", ColorTranslator.FromHtml("#fef3c7").ToArgb(), warning.GetPixel(52, 123).ToArgb());
+            Equal("stale status highlights the warning row", ColorTranslator.FromHtml("#C9F4DD").ToArgb(), warning.GetPixel(8, 132).ToArgb());
             foreach (string recovered in new string[] { "fresh", "sample" })
             {
                 Equal("successful status clears warning", null, SideScreenRenderer.SnapshotWarning(recovered));
                 using (Bitmap restored = SideScreenRenderer.Render(cached, recovered))
-                    for (int y = 119; y < 139; y++)
+                    for (int y = 129; y < 167; y++)
                         for (int x = 48; x < 432; x++)
                             Equal("successful strip matches original API", normal.GetPixel(x, y), restored.GetPixel(x, y));
             }
-            for (int y = 160; y < SideScreenRenderer.Height; y += 13)
+            for (int y = 167; y < SideScreenRenderer.Height; y += 13)
                 for (int x = 0; x < SideScreenRenderer.Width; x += 13)
                     Equal("cached metrics remain visible", normal.GetPixel(x, y), warning.GetPixel(x, y));
             Snapshot collectorWarning = new Snapshot {
@@ -310,11 +310,11 @@ public static class TestStreamCadenceProgram
             using (Bitmap alertOnly = SideScreenRenderer.Render(new Snapshot { Alert = collectorWarning.Alert }))
             using (Bitmap transportFirst = SideScreenRenderer.Render(collectorWarning, "stale:TimeoutException"))
             {
-                Equal("fresh transport preserves collector amber warning", ColorTranslator.FromHtml("#fef3c7").ToArgb(), alerted.GetPixel(52, 123).ToArgb());
-                for (int y = 119; y < 139; y++)
+                Equal("fresh transport preserves collector warning", ColorTranslator.FromHtml("#C9F4DD").ToArgb(), alerted.GetPixel(8, 132).ToArgb());
+                for (int y = 129; y < 167; y++)
                     for (int x = 48; x < 432; x++)
                     {
-                        Equal("collector warning excludes foreground/update and works with original API", alertOnly.GetPixel(x, y), alerted.GetPixel(x, y));
+                        Equal("collector warning stays in its own row with both render overloads", alertOnly.GetPixel(x, y), alerted.GetPixel(x, y));
                         Equal("transport interruption retains warning priority", warning.GetPixel(x, y), transportFirst.GetPixel(x, y));
                     }
             }
@@ -322,7 +322,7 @@ public static class TestStreamCadenceProgram
         Snapshot empty = SideScreenStreamApp.SelectSnapshotAfterFetchFailureForTest(null, new TimeoutException("synthetic"), out status);
         Equal("empty warning is explicit", "数据暂不可用", SideScreenRenderer.SnapshotWarning(status));
         using (Bitmap unavailable = SideScreenRenderer.Render(empty, status))
-            Equal("empty strip uses amber", ColorTranslator.FromHtml("#fef3c7").ToArgb(), unavailable.GetPixel(52, 123).ToArgb());
+            Equal("empty status highlights the warning row", ColorTranslator.FromHtml("#C9F4DD").ToArgb(), unavailable.GetPixel(8, 132).ToArgb());
         Equal("rendering never contaminates cached snapshot", before, SerializeSnapshot(cached));
     }
 

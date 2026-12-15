@@ -270,6 +270,7 @@ def next_sequence() -> int:
 def empty_snapshot() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
+        "palette": "B",
         "timestamp_unix_ms": 0,
         "sequence": 0,
         "time": None,
@@ -445,6 +446,10 @@ def _assemble_snapshot(
     snapshot = empty_snapshot()
     # Sensor overlays update only the outer metric dictionaries, owned by this snapshot.
     snapshot.update({key: dict(value) if isinstance(value, dict) else value for key, value in values.items()})
+    screen = _load_config().get("screen")
+    if isinstance(screen, dict) and str(screen.get("palette")).upper() == "A":
+        snapshot["palette"] = "A"
+    snapshot["physical_disks"] = [dict(disk) for disk in snapshot["physical_disks"]]
     timezone, refresh_interval = display_settings
     now_dt = dt.datetime.now(dt.timezone.utc)
     snapshot["timestamp_unix_ms"] = int(now_dt.timestamp() * 1000)
@@ -452,6 +457,10 @@ def _assemble_snapshot(
     snapshot["time"] = now_dt.astimezone(timezone).isoformat(timespec="seconds")
     snapshot["health"]["generated_at"] = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
     lhm_sampled_at = lhm_sensors.get("sampled_at_monotonic")
+    # The asynchronous read can complete between the source tick and publication.
+    if lhm_sampled_at is not None and _lhm_last_success_at > lhm_sampled_at:
+        lhm_sensors = read_lhm_sensor_snapshot(refresh=False)
+        lhm_sampled_at = lhm_sensors.get("sampled_at_monotonic")
     lhm_within_alert_grace = False
     if lhm_sampled_at is not None:
         lhm_age = time.monotonic() - lhm_sampled_at
@@ -473,8 +482,10 @@ def _assemble_snapshot(
     if "fps" not in values:
         failure = next((error["error"] for error in errors if error["component"] == "fps"), None)
         fps.update(status="error" if failure else "connecting", detail=failure)
-    game_reading = _align_displayed_fps(fps)
+    frames = fps.pop("_frame_samples", ())
+    game_reading = _align_displayed_fps(fps, snapshot["foreground_app"])
     _update_game_average(fps, game_reading)
+    _frame_history(fps, frames, now_dt)
     fps_status = fps.get("status")
     if "fps" in values and fps_status in {"stale", "error", "waiting_frames"}:
         errors.append(
@@ -501,10 +512,98 @@ def _assemble_snapshot(
         # Allow brief LHM reuse without hiding separate CPU/GPU probe failures.
         and (not lhm_within_alert_grace or _has_stale_reading(values.get(item["component"])))
     ]
-    if stale_hardware and not errors:
+    if fps_status == "waiting_frames" and len(errors) == 1:
+        # The FPS card and diagnostics still report the missing foreground frame.
+        snapshot["alert"].update(level="ok", message="系统正常")
+    if stale_hardware and snapshot["alert"]["level"] == "ok":
         snapshot["alert"]["level"] = "warn"
         snapshot["alert"]["message"] = "/".join(stale_hardware) + "部分指标为上次数据"
+    _mark_stale_fields(snapshot, values, lhm_sensors, lhm_within_alert_grace)
+    _panel_history.update(snapshot)
     return snapshot
+
+
+def _mark_stale_fields(snapshot, values, sensors, within_grace):
+    # An old NVML reading can coexist with fresh LHM clocks, or vice versa.
+    lhm_old = sensors.get("status") == "stale" and not within_grace
+    for part in ("cpu", "gpu", "memory"):
+        data = snapshot[part]
+        old = []
+        for field, value in data.items():
+            if value is None or not isinstance(value, (float, int, list)) or "history" in field or "count" in field:
+                continue
+            key = {"temperature_c": "temperature_celsius", "mem_clock_mhz": "memory_clock_mhz"}.get(field, field)
+            sensor = ("" if part == "memory" else part + "_") + key.replace("_ghz", "_mhz")
+            probe = "gpu" if field.startswith("vram_") else part
+            stale = lhm_old if sensors.get(sensor) is not None else _has_stale_reading(values.get(probe))
+            if stale and value != []:
+                old.append(field)
+        data["stale_fields"] = old
+
+
+class _PanelHistory(threading.local):
+    """The publisher owns the rolling window. Never mutate the source workers' readings."""
+
+    def __init__(self):
+        self.rows = deque(maxlen=60)
+        self.last_tick = None
+        self.since = {}
+        try:
+            self.cores = _optional_import("psutil").cpu_count(logical=False)
+        except Exception:
+            self.cores = None
+
+    def update(self, snapshot):
+        now = time.monotonic()
+        # Absorb sub-second scheduler jitter, leaving gaps only for missed publications.
+        step = round(now - self.last_tick) if self.last_tick is not None else 1
+        self.last_tick = now
+        if step > 1 or step < 0:
+            self.since.clear()
+            self.rows.extend([{}] * min(60, step - 1))
+        elif step == 0 and self.rows:
+            self.rows.pop()
+        current, active = {}, {}
+        self.rows.append(current)
+        cpu, gpu, memory = snapshot["cpu"], snapshot["gpu"], snapshot["memory"]
+        cpu["physical_count"] = self.cores
+        alert = snapshot["alert"]
+
+        def series(key, data, field, history=None):
+            value = data.get(field) if field not in data.get("stale_fields", ()) else None
+            current[key] = value
+            if history:
+                data[history] = [None] * (60 - len(self.rows)) + [row.get(key) for row in self.rows]
+            return value
+
+        def watch(key, value, limit, label, unit="%", disk=None, level="warn"):
+            if value is None or value < limit:
+                return
+            start = active[key] = self.since.get(key, now)
+            if now - start >= 5 and alert["level"] == "ok":
+                alert.update(level=level, message=f"{label} {value:.0f}{unit}",
+                             duration_seconds=int(now - start), disk_id=disk)
+
+        if alert["level"] == "warn":
+            cause = (alert["message"], *alert["items"])
+            active[cause] = self.since.get(cause, now)
+            alert["duration_seconds"] = int(now - active[cause])
+        for name, data, limit in (("CPU", cpu, 90), ("GPU", gpu, 85)):
+            key = name + "温度"
+            watch(key, series(key, data, "temperature_celsius", "temperature_history_celsius"), limit, key, "°C")
+        for disk in snapshot["physical_disks"]:
+            disk_id = disk.get("device_id")
+            drives = tuple(d.rstrip("\\").upper() for d in disk.get("volume_drives", ()))
+            key = (disk_id, disk.get("model"), disk.get("capacity_gb"), drives)
+            label = "系统盘" if "C:" in drives else "/".join(drives) or f"磁盘 {disk_id}"
+            value = series(key, disk, "activity_percent", "activity_history_percent")
+            watch(key, value, 95, label + "活动率", disk=disk_id)
+        for field, name in (("used_percent", "内存"), ("vram_usage_percent", "显存")):
+            watch(name, series(name, memory, field), 90, name + "占用")
+        for name, data in (("CPU", cpu), ("GPU", gpu)):
+            value = series(name, data, "usage_percent", "usage_history_percent")
+            watch(name, value, 95, name + "负载", level="info")
+        self.since = active
 
 
 def _publish_snapshot_files(snapshot: dict[str, Any]) -> None:
@@ -1140,7 +1239,7 @@ def _load_config() -> dict[str, Any]:
     return config
 
 
-def read_lhm_sensor_snapshot() -> dict[str, Any]:
+def read_lhm_sensor_snapshot(*, refresh: bool = True) -> dict[str, Any]:
     now = time.monotonic()
     with _lhm_cache_lock:
         if (
@@ -1154,7 +1253,7 @@ def read_lhm_sensor_snapshot() -> dict[str, Any]:
             live["sampled_at_monotonic"] = _lhm_last_success_at
             return live
 
-        if now >= _lhm_cache_expires_at:
+        if refresh and now >= _lhm_cache_expires_at:
             _start_lhm_sensor_refresh_locked()
 
         if _lhm_cache_value is not None:
@@ -2130,6 +2229,9 @@ def _optional_import(name: str) -> Any:
         return None
 
 
+_panel_history = _PanelHistory()
+
+
 def _read_cpu_model() -> str | None:
     if os.name == "nt":
         try:
@@ -2366,6 +2468,16 @@ async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
                                            h.current_fps, h.frametime_jitter) AS average_fps,
                        h.one_percent_low_fps,
                        h.frametime_ms,
+                       ARRAY(
+                           SELECT ROW(p.timestamp, p.frametime_ms,
+                                      p.measurement_quality->'frame_source'->>'pid'
+                                        = h.measurement_quality->'frame_source'->>'pid'
+                                      AND p.measurement_quality->'frame_source'->>'foreground_match'
+                                        = h.measurement_quality->'frame_source'->>'foreground_match')
+                           FROM public.fact_system_hardware AS p
+                           WHERE p.timestamp > now() - interval '60 seconds'
+                           ORDER BY p.timestamp DESC
+                       ) AS frame_samples,
                        h.fps_capture_status,
                        h.fps_capture_detail
                 FROM public.fact_system_hardware AS h
@@ -2440,11 +2552,26 @@ def _update_game_average(fps: dict[str, Any], reading: tuple[int, Any] | None) -
     fps["average"] = sum(s[3] for s in samples) / len(samples) if len(samples) >= 2 else None
 
 
-def _align_displayed_fps(fps: dict[str, Any]) -> tuple[int, Any] | None:
+def _frame_history(fps, frames, now):
+    # Use recorded times, not the 1 Hz display loop or a reciprocal of displayed FPS.
+    history = [None] * 60
+    if fps.get("status") == "active" and fps.get("frame_time_ms") is not None:
+        for stamp, value, same_source in frames:
+            if not same_source:
+                break
+            age = int((now - stamp).total_seconds())
+            if 0 <= age < 60 and value is not None and value > 0:
+                history[59 - age] = max(history[59 - age] or 0, value)
+    fps["frame_time_history_ms"] = history
+    fps["max_frame_time_ms"] = max((v for v in history if v is not None), default=None)
+
+
+def _align_displayed_fps(fps: dict[str, Any], app: dict[str, Any]) -> tuple[int, Any] | None:
     # Read at publication time. The database sampler can lag the overlay by several ticks.
     frame_pid = fps.pop("_frame_pid", None)
     game_sample = fps.pop("_game_sample", False)
     sampled_at = fps.pop("_frame_at", None)
+    fps["is_foreground_game"] = None
     if os.name != "nt" or fps["status"] == "disabled":
         return
     live = _read_displayed_fps()
@@ -2457,7 +2584,15 @@ def _align_displayed_fps(fps: dict[str, Any]) -> tuple[int, Any] | None:
     foreground = wintypes.DWORD()
     user32.GetWindowThreadProcessId(wintypes.HWND(user32.GetForegroundWindow()), ctypes.byref(foreground))
     same_row = foreground_row and foreground.value and str(foreground.value) == frame_pid
+    if app.get("process_id") != foreground.value:
+        # Never label the previous window with a newly focused game's frame rate.
+        app.clear()
+        app.update(process_id=foreground.value or None, source="switching")
+    if same_row and fps["status"] == "active" and game_sample is not None:
+        fps["is_foreground_game"] = bool(game_sample)
     if pid and pid == foreground.value:
+        if age <= 1:
+            fps["is_foreground_game"] = True
         if not same_row or fps["status"] == "stale" or current is None:
             fps.update(average=None, low_1_percent=None, frame_time_ms=None)
         status = "active" if current is not None else "waiting_frames"
@@ -2495,6 +2630,7 @@ def read_fps_snapshot() -> dict[str, Any]:
         "capture_detail": capture_detail,
         "frame_origin": timeaudit.get("frame_origin") or "归属未知",
         "_frame_pid": timeaudit.get("frame_pid"),
+        "_frame_samples": timeaudit.get("frame_samples", ()),
         "_game_sample": timeaudit.get("game_sample"),
         "_frame_at": timeaudit.get("timestamp"),
         "sample_age_seconds": None,
@@ -3214,6 +3350,9 @@ def read_physical_disks() -> list[dict[str, Any]]:
     lhm_source = (
         "lhm_stale" if lhm.get("status") == "stale" else "lhm"
     )
+    lhm_old = lhm_source == "lhm_stale" and (
+        time.monotonic() - lhm.get("sampled_at_monotonic", 0) >= LHM_STALE_ALERT_SECONDS
+    )
 
     result: list[dict[str, Any]] = []
     for disk in topology:
@@ -3247,6 +3386,8 @@ def read_physical_disks() -> list[dict[str, Any]]:
                 "write_bytes_per_second": rate.get("write_bytes_per_second"),
                 "activity_percent": activity,
                 "temperature_celsius": sensor.get("temperature_celsius"),
+                "stale_fields": [k for k in ("activity_percent", "temperature_celsius")
+                                 if lhm_old and sensor.get(k) is not None],
                 "source": source,
                 "status": status,
             }
@@ -3888,7 +4029,9 @@ def _memory_info_mb(memory_info: Any) -> float | None:
     return round(rss / (1024.0 * 1024.0), 1) if rss is not None else None
 
 
-def _aggregate_processes_by_name(processes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _aggregate_processes_by_name(
+    processes: list[dict[str, Any]], engines: dict[int, dict[str, float]] | None = None,
+) -> list[dict[str, Any]]:
     grouped: dict[str, dict[str, Any]] = {}
     for process in processes:
         name = _empty_to_none(process.get("name"))
@@ -3910,15 +4053,16 @@ def _aggregate_processes_by_name(processes: list[dict[str, Any]]) -> list[dict[s
             grouped[key] = group
 
         if process.get("cpu_percent") is not None:
-            group["cpu_percent"] = round(
-                (group["cpu_percent"] or 0.0) + float(process["cpu_percent"]),
-                1,
-            )
-        if process.get("gpu_percent") is not None:
-            group["gpu_percent"] = round(
-                (group["gpu_percent"] or 0.0) + float(process["gpu_percent"]),
-                1,
-            )
+            group["cpu_percent"] = (group["cpu_percent"] or 0.0) + process["cpu_percent"]
+        if engines is not None:
+            # No GPU context means idle. A present PID with only invalid counters is unknown.
+            counters = engines.get(process["pid"])
+            if counters == {}:
+                group["_incomplete"] = True
+            else:
+                totals = group.setdefault("_engines", {})
+                for engine, value in (counters or {}).items():
+                    totals[engine] = totals.get(engine, 0.0) + value
         if process.get("memory_mb") is not None:
             group["memory_mb"] = round(
                 (group["memory_mb"] or 0.0) + float(process["memory_mb"]),
@@ -3926,6 +4070,13 @@ def _aggregate_processes_by_name(processes: list[dict[str, Any]]) -> list[dict[s
             )
             group["memory_gb"] = round(group["memory_mb"] / 1024.0, 2)
 
+    for group in grouped.values():
+        if group["cpu_percent"] is not None:
+            group["cpu_percent"] = round(min(100.0, group["cpu_percent"]), 1)
+        # Sum same-name PIDs on the same engine, then use the busiest engine.
+        totals = group.pop("_engines", {})
+        if engines is not None and not group.pop("_incomplete", False):
+            group["gpu_percent"] = round(min(100.0, max(totals.values(), default=0.0)), 1)
     return list(grouped.values())
 
 
@@ -3933,7 +4084,7 @@ _PROCESS_SAMPLER = ProcessActivitySampler()
 
 
 def read_top_processes(limit: int = 5) -> list[dict[str, Any]]:
-    return _read_top_processes_helper_cache(limit)
+    return _read_top_processes_helper_cache(min(3, limit))
 
 
 def _read_top_processes_helper_cache(limit: int = 5) -> list[dict[str, Any]]:

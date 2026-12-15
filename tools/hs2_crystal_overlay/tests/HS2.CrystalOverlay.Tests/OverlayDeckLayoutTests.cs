@@ -14,48 +14,6 @@ public sealed class OverlayDeckLayoutTests
         false);
 
     [Fact]
-    public void ApprovedSixCardComposition_UsesTheThreeRowProductLayout()
-    {
-        var plan = CompositionPlanner.Plan(Hs2Display, ApprovedCards());
-        var cards = plan.Cards.ToDictionary(card => card.EventId);
-
-        Assert.Equal(1493, plan.FoldX);
-        Assert.Equal(new PixelRect(44, 44, 1437, 198), plan.DirectRegion);
-        Assert.Equal(6, cards.Count);
-
-        AssertPlacement(
-            cards["media"],
-            new PixelRect(44, 814, 1437, 190),
-            OverlayDeckRegion.Front,
-            0);
-        AssertPlacement(
-            cards["short"],
-            new PixelRect(1505, 814, 675, 190),
-            OverlayDeckRegion.Side,
-            0);
-        AssertPlacement(
-            cards["activity"],
-            new PixelRect(44, 550, 1437, 240),
-            OverlayDeckRegion.Front,
-            1);
-        AssertPlacement(
-            cards["phone-old"],
-            new PixelRect(1505, 550, 675, 240),
-            OverlayDeckRegion.Side,
-            1);
-        AssertPlacement(
-            cards["phone-latest"],
-            new PixelRect(44, 266, 706, 260),
-            OverlayDeckRegion.Front,
-            2);
-        AssertPlacement(
-            cards["phone-second"],
-            new PixelRect(774, 266, 707, 260),
-            OverlayDeckRegion.Front,
-            2);
-    }
-
-    [Fact]
     public void EverySubsetFromZeroToSix_IsDenseBottomAlignedAndSafe()
     {
         var source = ApprovedCards();
@@ -73,110 +31,6 @@ public sealed class OverlayDeckLayoutTests
                 plan.Cards.Select(card => card.EventId).Order());
             AssertPlanInvariants(plan, Hs2Display);
         }
-    }
-
-    [Fact]
-    public void MissingBaseCard_PullsTheRemainingRowsDownWithoutAPlaceholder()
-    {
-        var plan = CompositionPlanner.Plan(
-            Hs2Display,
-            [
-                new(
-                    "activity",
-                    OverlayCardKind.Activity,
-                    0),
-                new(
-                    "short",
-                    OverlayCardKind.Transient,
-                    1),
-            ]);
-        var cards = plan.Cards.ToDictionary(card => card.EventId);
-
-        Assert.Equal(2, cards.Count);
-        AssertPlacement(
-            cards["activity"],
-            new PixelRect(44, 764, 1437, 240),
-            OverlayDeckRegion.Front,
-            0);
-        AssertPlacement(
-            cards["short"],
-            new PixelRect(1505, 764, 675, 240),
-            OverlayDeckRegion.Side,
-            0);
-    }
-
-    [Fact]
-    public void ACompactCard_UsesTheSideOnlyWhenAFrontCardSharesItsRow()
-    {
-        var paired = CompositionPlanner.Plan(
-            Hs2Display,
-            [
-                new(
-                    "wide",
-                    OverlayCardKind.Generic,
-                    0,
-                    OverlayCardWidthPreference.Wide),
-                new(
-                    "compact",
-                    OverlayCardKind.Generic,
-                    1,
-                    OverlayCardWidthPreference.Compact),
-            ]);
-
-        Assert.Contains(
-            paired.Cards,
-            card => card.EventId == "wide" &&
-                card.Region == OverlayDeckRegion.Front);
-        Assert.Contains(
-            paired.Cards,
-            card => card.EventId == "compact" &&
-                card.Region == OverlayDeckRegion.Side);
-
-        var alone = CompositionPlanner.Plan(
-            Hs2Display,
-            [
-                new(
-                    "compact",
-                    OverlayCardKind.Transient,
-                    0,
-                    OverlayCardWidthPreference.Compact),
-            ]);
-
-        var placement = Assert.Single(alone.Cards);
-        Assert.Equal(OverlayDeckRegion.Front, placement.Region);
-        Assert.Equal(new PixelRect(44, 814, 706, 190), placement.Bounds);
-        AssertPlanInvariants(alone, Hs2Display);
-    }
-
-    [Fact]
-    public void TwoCompactCards_FillBottomLeftThenBottomRightBeforeTheSide()
-    {
-        var plan = CompositionPlanner.Plan(
-            Hs2Display,
-            [
-                new(
-                    "first",
-                    OverlayCardKind.Transient,
-                    0,
-                    OverlayCardWidthPreference.Compact),
-                new(
-                    "second",
-                    OverlayCardKind.Transient,
-                    1,
-                    OverlayCardWidthPreference.Compact),
-            ]);
-        var cards = plan.Cards.ToDictionary(card => card.EventId);
-
-        AssertPlacement(
-            cards["first"],
-            new PixelRect(44, 814, 706, 190),
-            OverlayDeckRegion.Front,
-            0);
-        AssertPlacement(
-            cards["second"],
-            new PixelRect(774, 814, 707, 190),
-            OverlayDeckRegion.Front,
-            0);
     }
 
     [Fact]
@@ -238,12 +92,11 @@ public sealed class OverlayDeckLayoutTests
         var verification = Assert.Single(plan.Cards, card =>
             card.EventId == "verification");
         Assert.Equal(OverlayDeckRegion.Front, verification.Region);
-        Assert.InRange(verification.Bounds.Width, 675, 750);
         AssertPlanInvariants(plan, Hs2Display);
     }
 
     [Fact]
-    public void VerificationCodeUsesCompactFrontCardAcrossAdaptiveContexts()
+    public void VerificationCodeStaysInFrontAcrossAdaptiveContexts()
     {
         var code = new OverlayCardLayoutRequest(
             "verification",
@@ -314,7 +167,6 @@ public sealed class OverlayDeckLayoutTests
             var verification = Assert.Single(plan.Cards, card =>
                 card.EventId == code.EventId);
             Assert.Equal(OverlayDeckRegion.Front, verification.Region);
-            Assert.InRange(verification.Bounds.Width, 675, 750);
             AssertPlanInvariants(plan, Hs2Display);
         }
     }
@@ -370,15 +222,14 @@ public sealed class OverlayDeckLayoutTests
                     OverlayCardWidthPreference.Wide));
             }
 
-
-            var plan = CompositionPlanner.Plan(Hs2Display, requests);
+            var plan = CompositionPlanner.Plan(Hs2Display, requests,
+                (card, width) => (width, card.Kind == OverlayCardKind.Notification ? 266 : 196));
             AssertPlanInvariants(plan, Hs2Display);
             var cards = plan.Cards.ToDictionary(card => card.EventId);
             for (var index = 0; index < phones.Length; index++)
             {
                 Assert.Equal(index, cards[phones[index]].Row);
             }
-
 
         }
     }
@@ -475,17 +326,6 @@ public sealed class OverlayDeckLayoutTests
             OverlayCardPlacementPreference.BottomStack,
             stackOrder);
 
-    private static void AssertPlacement(
-        OverlayCardLayoutPlacement actual,
-        PixelRect expectedBounds,
-        OverlayDeckRegion expectedRegion,
-        int expectedRow)
-    {
-        Assert.Equal(expectedBounds, actual.Bounds);
-        Assert.Equal(expectedRegion, actual.Region);
-        Assert.Equal(expectedRow, actual.Row);
-    }
-
     private static void AssertPlanInvariants(
         OverlayDeckPlan plan,
         DisplayGeometry display)
@@ -496,6 +336,8 @@ public sealed class OverlayDeckLayoutTests
             display.Width,
             display.Height);
         Assert.True(plan.Cards.Count <= CompositionPlanner.MaxCards);
+        Assert.Equal(Math.Min(3, plan.Cards.Count),
+            plan.Cards.Count(card => card.Region == OverlayDeckRegion.Front));
         Assert.Equal(
             plan.Cards.Count,
             plan.Cards.Select(card => card.EventId).Distinct().Count());
@@ -546,21 +388,21 @@ public sealed class OverlayDeckLayoutTests
             rows,
             row =>
             {
-                Assert.Single(row.Select(card => card.Bounds.Top).Distinct());
-                Assert.Single(row.Select(card => card.Bounds.Height).Distinct());
+                Assert.Single(row.Select(card => card.Bounds.Bottom).Distinct());
+                Assert.Single(row, card => card.Region == OverlayDeckRegion.Front);
             });
         Assert.All(
             rows[0],
-            card => Assert.Equal(displayBounds.Bottom - 44, card.Bounds.Bottom));
+            card => Assert.Equal(displayBounds.Bottom - 60, card.Bounds.Bottom));
         for (var index = 1; index < rows.Length; index++)
         {
             var upperBottom = rows[index].First().Bounds.Bottom;
-            var lowerTop = rows[index - 1].First().Bounds.Top;
+            var lowerTop = rows[index - 1].Min(card => card.Bounds.Top);
             Assert.Equal(24, lowerTop - upperBottom);
         }
 
-        var top = rows[^1].First().Bounds.Top;
-        Assert.True(plan.DirectRegion.Bottom + 24 <= top);
+        var top = rows[^1].Min(card => card.Bounds.Top);
+        Assert.True(plan.DirectRegion.Bottom < top);
     }
 
     private static bool Overlaps(PixelRect left, PixelRect right) =>

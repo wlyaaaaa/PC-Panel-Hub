@@ -3,7 +3,8 @@
     "port": "COM7"
   },
   "screen": {
-    "dataRefreshMs": 1000
+    "dataRefreshMs": 1000,
+    "palette": "B"
   },
   "metrics": {
     "url": "http://127.0.0.1:18765/snapshot",

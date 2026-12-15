@@ -6,6 +6,9 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class Snapshot
     {
+        [DataMember(Name = "palette")]
+        public string Palette { get; set; }
+
         [DataMember(Name = "schema_version")]
         public int? SchemaVersion { get; set; }
 
@@ -80,6 +83,9 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class WeatherSnapshot
     {
+        [DataMember(Name = "status")]
+        public string Status { get; set; }
+
         [DataMember(Name = "city")]
         public string City { get; set; }
 
@@ -123,6 +129,12 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class AlertSnapshot
     {
+        [DataMember(Name = "duration_seconds")]
+        public int? DurationSeconds { get; set; }
+
+        [DataMember(Name = "disk_id")]
+        public string DiskId { get; set; }
+
         [DataMember(Name = "level")]
         public string Level { get; set; }
 
@@ -158,6 +170,18 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class CpuSnapshot
     {
+        [DataMember(Name = "physical_count")]
+        public int? PhysicalCount { get; set; }
+
+        [DataMember(Name = "temperature_history_celsius")]
+        public double?[] TemperatureHistoryCelsius { get; set; }
+
+        [DataMember(Name = "usage_history_percent")]
+        public double?[] UsageHistoryPercent { get; set; }
+
+        [DataMember(Name = "stale_fields")]
+        public string[] StaleFields { get; set; }
+
         [DataMember(Name = "model")]
         public string Model { get; set; }
 
@@ -195,6 +219,15 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class GpuSnapshot
     {
+        [DataMember(Name = "temperature_history_celsius")]
+        public double?[] TemperatureHistoryCelsius { get; set; }
+
+        [DataMember(Name = "usage_history_percent")]
+        public double?[] UsageHistoryPercent { get; set; }
+
+        [DataMember(Name = "stale_fields")]
+        public string[] StaleFields { get; set; }
+
         [DataMember(Name = "model")]
         public string Model { get; set; }
 
@@ -247,6 +280,15 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class FpsSnapshot
     {
+        [DataMember(Name = "is_foreground_game")]
+        public bool? IsForegroundGame { get; set; }
+
+        [DataMember(Name = "frame_time_history_ms")]
+        public double?[] FrameTimeHistoryMs { get; set; }
+
+        [DataMember(Name = "max_frame_time_ms")]
+        public double? MaxFrameTimeMs { get; set; }
+
         [DataMember(Name = "capture_status")]
         public string CaptureStatus { get; set; }
 
@@ -281,6 +323,9 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class MemorySnapshot
     {
+        [DataMember(Name = "stale_fields")]
+        public string[] StaleFields { get; set; }
+
         [DataMember(Name = "ram_usage_percent")]
         public double? RamUsagePercent { get; set; }
 
@@ -352,6 +397,15 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class PhysicalDiskSnapshot
     {
+        [DataMember(Name = "device_id")]
+        public string DeviceId { get; set; }
+
+        [DataMember(Name = "activity_history_percent")]
+        public double?[] ActivityHistoryPercent { get; set; }
+
+        [DataMember(Name = "stale_fields")]
+        public string[] StaleFields { get; set; }
+
         [DataMember(Name = "model")]
         public string Model { get; set; }
 
@@ -401,6 +455,9 @@ namespace TURZX.SideScreen
     [DataContract]
     public sealed class NetworkSnapshot
     {
+        [DataMember(Name = "latency_status")]
+        public string LatencyStatus { get; set; }
+
         [DataMember(Name = "download_bytes_per_second")]
         public double? DownloadBytesPerSecond { get; set; }
 

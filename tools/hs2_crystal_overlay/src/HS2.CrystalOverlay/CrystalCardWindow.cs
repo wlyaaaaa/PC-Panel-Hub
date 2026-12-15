@@ -39,90 +39,37 @@ internal sealed class CrystalCardWindow : IDisposable
         }
     }
 
-    internal void Render(
-        OverlayItem? item,
-        OverlayPlacement placement)
-    {
-        Render(item, placement.Card, DateTimeOffset.Now);
-    }
+    internal bool HasScrollingText { get; private set; }
 
-    internal void Render(
-        OverlayItem? item,
-        PixelRect maximum,
-        DateTimeOffset now)
+    internal static OverlayDeckPlan Plan(
+        DisplayGeometry display,
+        IReadOnlyList<OverlayCardLayoutRequest> requests,
+        IReadOnlyList<OverlayItem> cards)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        if (item is null)
+        if (cards.Count == 0)
         {
-            _ = NativeMethods.ShowWindow(hwnd, NativeMethods.SwHide);
-            return;
+            return CompositionPlanner.Plan(display, requests);
         }
 
-        var target = ResolveCardRect(item, maximum);
-        RenderExact(item, target, now);
+        using var surface = new Bitmap(1, 1);
+        using var graphics = Graphics.FromImage(surface);
+        ConfigureGraphics(graphics);
+        return CompositionPlanner.Plan(display, requests,
+            (card, limit) => Measure(graphics, cards[card.SortOrder].Request, limit));
     }
 
     internal void RenderExact(
-        OverlayItem? item,
+        OverlayItem item,
         PixelRect target,
         DateTimeOffset now,
         DateTimeOffset? notificationScrollStartedAt = null)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        if (item is null)
-        {
-            Hide();
-            return;
-        }
-
-        using var bitmap = new Bitmap(
-            target.Width,
-            target.Height,
-            PixelFormat.Format32bppArgb);
+        using var bitmap = new Bitmap(target.Width, target.Height, PixelFormat.Format32bppPArgb);
         using (var graphics = Graphics.FromImage(bitmap))
         {
-            ConfigureGraphics(graphics);
-            graphics.Clear(Color.Transparent);
-            DrawCrystalSurface(
-                graphics,
-                target.Width,
-                target.Height,
-                item.Policy.VisualTier ==
-                OverlayVisualTier.StackedNotification);
-            if (item.Request.Kind ==
-                     OverlayKind.PhoneVerificationCode)
-            {
-                DrawVerificationCode(
-                    graphics,
-                    item,
-                    target.Width,
-                    target.Height);
-            }
-            else if (item.Request.Kind is
-                OverlayKind.MediaActive or OverlayKind.MediaTrackChange)
-            {
-                DrawMedia(
-                    graphics,
-                    item,
-                    target.Width,
-                    target.Height,
-                    now);
-            }
-            else if (item.Policy.VisualTier ==
-                     OverlayVisualTier.StackedNotification)
-            {
-                DrawPhoneNotification(
-                    graphics,
-                    item,
-                    target.Width,
-                    target.Height,
-                    now,
-                    notificationScrollStartedAt ?? item.PublishedAt);
-            }
-            else
-            {
-                DrawEvent(graphics, item, target.Width, target.Height);
-            }
+            var elapsed = (now - (notificationScrollStartedAt ?? item.PublishedAt)).TotalSeconds;
+            Paint(graphics, item.Request, target.Width, target.Height, elapsed);
         }
 
         Present(bitmap, target);
@@ -158,421 +105,357 @@ internal sealed class CrystalCardWindow : IDisposable
             System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
     }
 
-    private static void DrawCrystalSurface(
-        Graphics graphics,
-        int width,
-        int height,
-        bool notificationSurface)
+    private static readonly Color Ink = Color.FromArgb(11, 52, 50);
+    private static readonly Color Green = Color.FromArgb(0, 166, 80);
+    private const int RightPadding = 40;
+    private const int BodyLineHeight = 70;
+
+    private sealed record CardText(
+        string Title, string Body, int Left = 168, int TitleSize = 63, int BodySize = 56,
+        bool Bold = false, string? Timestamp = null, string? GameStart = null);
+
+    private static CardText TextFor(OverlayRequest request)
     {
-        var outer = new RectangleF(1.5f, 1.5f, width - 3, height - 3);
-        using var path = RoundedRectangle(outer, 34);
-        var washStart = notificationSurface
-            ? Color.FromArgb(24, 154, 255, 211)
-            : Color.FromArgb(22, 255, 255, 255);
-        var washEnd = notificationSurface
-            ? Color.FromArgb(7, 185, 255, 222)
-            : Color.FromArgb(7, 226, 255, 246);
-        using var clearWash = new LinearGradientBrush(
-            outer,
-            washStart,
-            washEnd,
-            LinearGradientMode.ForwardDiagonal);
-        graphics.FillPath(clearWash, path);
-
-        using var edge = new Pen(
-            notificationSurface
-                ? Color.FromArgb(152, 186, 255, 222)
-                : Color.FromArgb(142, 246, 255, 255),
-            1.35f);
-        graphics.DrawPath(edge, path);
-
-        var inner = new RectangleF(4, 4, width - 8, height - 8);
-        using var innerPath = RoundedRectangle(inner, 31);
-        using var innerEdge = new Pen(
-            notificationSurface
-                ? Color.FromArgb(34, 98, 244, 178)
-                : Color.FromArgb(26, 173, 247, 255),
-            1);
-        graphics.DrawPath(innerEdge, innerPath);
-
-        using var highlight = new LinearGradientBrush(
-            new RectangleF(48, 2, width - 96, 2),
-            Color.Transparent,
-            notificationSurface
-                ? Color.FromArgb(184, 208, 255, 232)
-                : Color.FromArgb(178, 255, 255, 255),
-            LinearGradientMode.Horizontal);
-        graphics.FillRectangle(highlight, 48, 2, width - 96, 1.3f);
+        var visual = request.Visual;
+        var title = request.Title.ReplaceLineEndings(" ").Trim();
+        var body = request.Body?.Trim() ?? "";
+        switch (request.Kind)
+        {
+            case OverlayKind.MediaActive:
+            case OverlayKind.MediaTrackChange:
+                var expanded = request.Kind == OverlayKind.MediaTrackChange;
+                var artist = string.Join(expanded ? "\n" : " · ",
+                    new[] { visual?.TranslatedTitle, visual?.Subtitle }
+                        .Where(text => !string.IsNullOrWhiteSpace(text))
+                        .Distinct());
+                return new(title, artist, expanded ? 203 : 168, expanded ? 66 : 63,
+                    expanded ? 52 : 56);
+            case OverlayKind.GameActive:
+            case OverlayKind.GameSummary:
+                return new(title, body, 203, 61, 44, Bold: true, GameStart: visual?.Meta);
+            case OverlayKind.AiPending:
+                return new(title.Length > 0 ? title : "等你选择", body, 164, 60, 52, Bold: true);
+            case OverlayKind.DeviceOrNetwork:
+                return new(title, body, BodySize: 48);
+            default:
+                var app = visual?.Subtitle?.Trim();
+                if (title.Length == 0) title = string.IsNullOrEmpty(app) ? "手机通知" : app;
+                // Longer app names do not fit the square source badge.
+                if (app is { Length: > 4 } && !IsWeChat(app) &&
+                    !title.Contains(app, StringComparison.OrdinalIgnoreCase))
+                {
+                    title = $"{title} · {app}";
+                }
+                return new(title, body, Timestamp: visual?.Meta);
+        }
     }
 
-    private void DrawMedia(
-        Graphics graphics,
-        OverlayItem item,
-        int width,
-        int height,
-        DateTimeOffset now)
+    private static bool IsWeChat(string? app) =>
+        app is "微信" or "com.tencent.mm" || string.Equals(app, "WeChat", StringComparison.OrdinalIgnoreCase);
+
+    private static Font UiFont(float size, bool bold = false) =>
+        new("Microsoft YaHei", size, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+
+    private static int WidthOf(Graphics graphics, string? text, Font font)
     {
-        var visual = item.Request.Visual;
-        var marqueeProgress = AmbientMarqueeProgress(now);
-        var expanded = item.Request.Kind == OverlayKind.MediaTrackChange;
-        var padding = expanded ? 30f : 24f;
-        var contentX = padding;
-        var artworkSize = height - padding * 2;
-        if (TryDrawArtwork(
-                graphics,
-                visual?.ArtworkPath,
-                new RectangleF(padding, padding, artworkSize, artworkSize)))
+        if (string.IsNullOrEmpty(text)) return 0;
+        using var format = StringFormat.GenericTypographic;
+        return (int)Math.Ceiling(graphics.MeasureString(text, font, PointF.Empty, format).Width);
+    }
+
+    private static (int Width, int Height) Measure(Graphics graphics, OverlayRequest request, int limit)
+    {
+        if (request.Kind == OverlayKind.PhoneVerificationCode)
         {
-            contentX += artworkSize + 28;
+            var code = request.Visual?.VerificationCode ?? request.Title;
+            using var digits = CodeFont(code);
+            return (WidthOf(graphics, code, digits) + 105, 178);
         }
 
-        var right = width - padding;
-        var accent = ParseColor(
-            visual?.AccentHex,
-            Color.FromArgb(244, 137, 247, 255));
-        var titleTop = expanded ? 32f : 28f;
-        using var dot = new SolidBrush(accent);
-        graphics.FillEllipse(
-            dot,
-            contentX,
-            titleTop + (expanded ? 16 : 12),
-            expanded ? 11 : 9,
-            expanded ? 11 : 9);
-        contentX += expanded ? 23 : 20;
-
-        var titleRight = expanded ? right - 205 : right;
-        DrawScrollingText(
-            graphics,
-            item.Request.Title,
-            new RectangleF(
-                contentX,
-                titleTop,
-                Math.Max(100, titleRight - contentX),
-                expanded ? 62 : 64),
-            expanded ? 48 : 52,
-            FontStyle.Bold,
-            Color.FromArgb(252, 255, 255, 255),
-            marqueeProgress);
-
-        if (expanded)
+        var text = TextFor(request);
+        using var title = UiFont(text.TitleSize, true);
+        using var body = UiFont(text.BodySize, text.Bold);
+        using var time = UiFont(42, true);
+        using var meta = UiFont(34, true);
+        var titleWidth = WidthOf(graphics, text.Title, title);
+        if (!string.IsNullOrEmpty(text.Timestamp))
         {
-            DrawText(
-                graphics,
-                visual?.Eyebrow ??
-                SourceName(item.Request.Source),
-                new RectangleF(
-                    right - 190,
-                    25,
-                    190,
-                    40),
-                19,
-                FontStyle.Bold,
-                Color.FromArgb(207, 206, 250, 255),
-                StringAlignment.Far);
+            titleWidth += WidthOf(graphics, text.Timestamp, time) + 42;
         }
-
-        var subtitle = string.Join(
-            "  ·  ",
-            new[]
+        var bodyWidth = WidthOf(graphics, text.Body, body);
+        var available = limit - text.Left - RightPadding;
+        var height = request.Kind switch
+        {
+            OverlayKind.GameActive or OverlayKind.GameSummary => 192,
+            OverlayKind.MediaTrackChange => 228,
+            _ when text.Body.Length == 0 => 152,
+            _ => 196,
+        };
+        if (!string.IsNullOrEmpty(text.GameStart))
+        {
+            var startWidth = WidthOf(graphics, text.GameStart, meta);
+            bodyWidth = bodyWidth + 30 + startWidth;
+            if (bodyWidth > available)
             {
-                visual?.TranslatedTitle,
-                visual?.Subtitle,
-            }.Where(value => !string.IsNullOrWhiteSpace(value)));
-        if (!string.IsNullOrWhiteSpace(subtitle))
+                height = 244;
+            }
+        }
+        else if (request.Kind != OverlayKind.GameSummary &&
+            (bodyWidth > available || text.Body.Contains('\n') || text.Body.Contains('\r')))
         {
-            DrawFittedText(
-                graphics,
-                subtitle,
-                new RectangleF(
-                    contentX,
-                    titleTop + (expanded ? 64 : 62),
-                    right - contentX,
-                    expanded ? 43 : 38),
-                expanded ? 34 : 32,
-                expanded ? 28 : 26,
-                FontStyle.Regular,
-                Color.FromArgb(225, 224, 246, 249));
+            height = 266;
         }
 
+        var width = text.Left + Math.Max(titleWidth, bodyWidth) + RightPadding;
+        return (Math.Clamp(width, 320, limit), height);
     }
 
-    private static void DrawPhoneNotification(
-        Graphics graphics,
-        OverlayItem item,
-        int width,
-        int height,
-        DateTimeOffset now,
-        DateTimeOffset scrollStartedAt)
+    private static Font CodeFont(string code) =>
+        UiFont(code.Length switch { <= 4 => 120, 5 => 114, 6 => 108, 7 => 100, _ => 92 }, true);
+
+    private void Paint(Graphics graphics, OverlayRequest request, int width, int height, double elapsed)
     {
-        var visual = item.Request.Visual;
-        var sizing = NotificationSizing(width, height);
-        var padding = sizing.Padding;
-        var accent = ParseColor(
-            visual?.AccentHex,
-            Color.FromArgb(244, 112, 240, 178));
-
-        using var dot = new SolidBrush(accent);
-        graphics.FillEllipse(dot, padding, 28, 10, 10);
-        DrawText(
-            graphics,
-            visual?.Eyebrow ?? KindLabel(item.Request.Kind),
-            new RectangleF(
-                padding + 22,
-                12,
-                width * 0.52f,
-                48),
-            sizing.Narrow ? 21 : 24,
-            FontStyle.Bold,
-            Color.FromArgb(238, 122, 245, 184));
-        DrawFittedText(
-            graphics,
-            visual?.Subtitle ?? SourceName(item.Request.Source),
-            new RectangleF(
-                width * 0.54f,
-                12,
-                width - width * 0.54f - padding,
-                48),
-            sizing.Narrow ? 20 : 23,
-            17,
-            FontStyle.Regular,
-            Color.FromArgb(220, 169, 238, 204));
-
-        var viewport = new RectangleF(
-            padding,
-            sizing.HeaderHeight,
-            width - padding * 2,
-            height - sizing.HeaderHeight - sizing.BottomReserve);
-        // Titles stay on one fixed line so the body viewport is stable even
-        // when a notification carries a very long mixed-language title.
-        var titleHeight = MeasureLineHeight(
-            graphics,
-            item.Request.Title,
-            viewport.Width,
-            sizing.TitleSize,
-            FontStyle.Bold);
-        var preferredBodyLineHeight = MeasureWrappedText(
-            graphics,
-            "字",
-            viewport.Width,
-            sizing.BodySize,
-            FontStyle.Regular);
-        var bodyLayout = NotificationBodyLayout.Create(
-            height,
-            sizing.HeaderHeight,
-            titleHeight,
-            sizing.TitleBodyGap,
-            sizing.BottomReserve,
-            preferredBodyLineHeight);
-        var bodySize = preferredBodyLineHeight <= 0
-            ? sizing.BodySize
-            : sizing.BodySize *
-                (float)(bodyLayout.LineHeight / preferredBodyLineHeight);
-        var bodyHeight = string.IsNullOrWhiteSpace(item.Request.Body)
-            ? 0
-            : MeasureWrappedText(
-                graphics,
-                item.Request.Body!,
-                viewport.Width,
-                bodySize,
-                FontStyle.Regular);
-
-        DrawFittedText(
-            graphics,
-            item.Request.Title,
-            new RectangleF(
-                viewport.Left,
-                viewport.Top,
-                viewport.Width,
-                titleHeight + 4),
-            sizing.TitleSize,
-            sizing.TitleSize * 0.62f,
-            FontStyle.Bold,
-            Color.FromArgb(252, 225, 255, 239));
-
-        if (bodyHeight > 0)
+        ConfigureGraphics(graphics);
+        graphics.Clear(Color.Transparent);
+        HasScrollingText = false;
+        DrawGlass(graphics, width, height);
+        if (request.Kind == OverlayKind.PhoneVerificationCode)
         {
-            var scrollProgress = NotificationScrollProgress(
-                scrollStartedAt,
-                now);
-            var bodyProgress = SmoothHeldProgress(
-                MarqueeMotion.SpeedUpHeldProgress(scrollProgress));
-            var offset = bodyLayout.ShouldScroll(bodyHeight)
-                ? (float)bodyLayout.OffsetForProgress(
-                    bodyProgress,
-                    bodyHeight)
-                : 0;
-            var bodyViewport = new RectangleF(
-                viewport.Left,
-                (float)bodyLayout.BodyTop,
-                viewport.Width,
-                (float)bodyLayout.ViewportHeight);
+            var code = request.Visual?.VerificationCode ?? request.Title;
+            using var font = CodeFont(code);
+            using var digits = new SolidBrush(Ink);
+            DrawCentered(graphics, code, font, digits, new RectangleF(0, 0, width, height));
+            return;
+        }
+
+        var text = TextFor(request);
+        DrawIcon(graphics, request, text, height);
+        using var title = UiFont(text.TitleSize, true);
+        using var body = UiFont(text.BodySize, text.Bold);
+        using var inkTitle = new SolidBrush(Color.FromArgb(10, 57, 56));
+        using var ink = new SolidBrush(Ink);
+        var available = width - text.Left - RightPadding;
+        var titleWidth = available;
+        var game = request.Kind is OverlayKind.GameActive or OverlayKind.GameSummary;
+        var lines = game ? [] : Wrap(graphics, text.Body, body, available);
+        var visible = Math.Min(NotificationBodyLayout.DefaultVisibleLines, lines.Count);
+        var baseline = game
+            ? 84 + (height - 192) * .12f
+            : visible == 0 ? height / 2f + 22
+            : 82 + (height - (visible > 1 ? 266 : 196)) * .38f;
+        var progress = MarqueeMotion.NotificationProgress(elapsed);
+
+        if (!string.IsNullOrEmpty(text.Timestamp))
+        {
+            using var time = UiFont(42, true);
+            var timeWidth = WidthOf(graphics, text.Timestamp, time);
+            DrawAt(graphics, text.Timestamp, time, ink, width - RightPadding - timeWidth, baseline - 1);
+            titleWidth -= timeWidth + 32;
+        }
+        DrawLine(graphics, text.Title, title, inkTitle, text.Left, baseline, titleWidth, progress);
+        if (game)
+        {
+            DrawGameDetails(graphics, text, body, ink, available, height, progress);
+        }
+        else if (visible > 0)
+        {
+            var layout = NotificationBodyLayout.Create(height, 0, baseline, 17, 7,
+                BodyLineHeight, visible);
+            var contentHeight = layout.LineHeight * lines.Count;
+            HasScrollingText |= layout.ShouldScroll(contentHeight);
+            var motion = SmoothHeldProgress(MarqueeMotion.SpeedUpHeldProgress(progress));
+            var offset = layout.OffsetForProgress(motion, contentHeight);
             var state = graphics.Save();
-            graphics.SetClip(bodyViewport);
-            DrawWrappedText(
-                graphics,
-                item.Request.Body!,
-                new RectangleF(
-                    viewport.Left,
-                    bodyViewport.Top - offset,
-                    viewport.Width,
-                    bodyHeight + 4),
-                bodySize,
-                FontStyle.Regular,
-                Color.FromArgb(242, 174, 247, 211));
+            graphics.SetClip(new RectangleF(text.Left - 3, (float)layout.BodyTop,
+                available + 6, (float)layout.ViewportHeight));
+            var first = (int)(offset / layout.LineHeight);
+            for (var i = first; i < Math.Min(first + visible + 1, lines.Count); i++)
+            {
+                var center = layout.BodyTop + (i + .5) * layout.LineHeight - offset;
+                DrawAt(graphics, lines[i], body, ink, text.Left, (float)center + body.Size * .41f);
+            }
             graphics.Restore(state);
         }
     }
 
-    private static void DrawVerificationCode(
-        Graphics graphics,
-        OverlayItem item,
-        int width,
-        int height)
+    private void DrawGameDetails(Graphics graphics, CardText text, Font body, Brush ink,
+        int available, int height, double progress)
     {
-        var visual = item.Request.Visual;
-        var narrow = width < 900;
-        var padding = narrow ? 30f : 40f;
-        var code = visual?.VerificationCode ?? item.Request.Title;
-        var preferredSize = code.Length switch
+        using var meta = UiFont(34, true);
+        var startWidth = WidthOf(graphics, text.GameStart, meta);
+        var separate = startWidth > 0 && WidthOf(graphics, text.Body, body) + 30 + startWidth > available;
+        DrawLine(graphics, text.Body, body, ink, text.Left, separate ? height / 2f + 29 : 155,
+            available, progress);
+        if (!string.IsNullOrEmpty(text.GameStart))
         {
-            <= 4 => 120f,
-            5 => 114f,
-            6 => 108f,
-            7 => 100f,
-            _ => 92f,
-        };
-        DrawFittedText(
-            graphics,
-            code,
-            new RectangleF(
-                padding,
-                0,
-                width - padding * 2,
-                height),
-            preferredSize,
-            72f,
-            FontStyle.Bold,
-            Color.FromArgb(252, 225, 255, 239),
-            StringAlignment.Center);
+            var left = separate ? text.Left : text.Left + available - startWidth;
+            DrawLine(graphics, text.GameStart, meta, ink, left, separate ? height - 29 : 155,
+                available, progress);
+        }
     }
 
-    private static void DrawEvent(
-        Graphics graphics,
-        OverlayItem item,
-        int width,
-        int height)
+    private static List<string> Wrap(Graphics graphics, string body, Font font, int width)
     {
-        var visual = item.Request.Visual;
-        var compact = item.Request.Kind is
-            OverlayKind.GameActive or
-            OverlayKind.DeviceOrNetwork;
-        var operation = item.Request.Kind is
-            OverlayKind.DeviceOrNetwork;
-        var narrow = width < 900;
-        var padding = compact ? 40f : 50f;
-        var accent = ParseColor(
-            visual?.AccentHex,
-            item.Policy.VisualTier == OverlayVisualTier.Emphasis
-                ? Color.FromArgb(250, 255, 117, 137)
-                : Color.FromArgb(244, 137, 247, 255));
-        using var dot = new SolidBrush(accent);
-        graphics.FillEllipse(dot, padding, 32, 10, 10);
-        DrawText(
-            graphics,
-            visual?.Eyebrow ?? KindLabel(item.Request.Kind),
-            new RectangleF(padding + 22, 16, width * 0.55f, 50),
-            compact ? 24 : 28,
-            FontStyle.Bold,
-            Color.FromArgb(228, 232, 252, 255));
-        DrawText(
-            graphics,
-            SourceName(item.Request.Source),
-            new RectangleF(width - padding - 220, 18, 220, 48),
-            compact ? 21 : 24,
-            FontStyle.Regular,
-            Color.FromArgb(204, 217, 243, 248),
-            StringAlignment.Far);
-
-        var titleTop = operation ? 48f : compact ? 70f : 84f;
-        var operationTitleHeight = Math.Clamp(
-            height * 0.38f,
-            62f,
-            narrow ? 72f : 78f);
-        var titleSize = operation
-            ? narrow ? 52f : 60f
-            : item.Request.Kind == OverlayKind.GameActive
-                ? narrow ? 52f : 58f
-                : compact ? 50f : (float)item.Policy.Typography.TitlePx;
-        var titleHeight = operation
-            ? operationTitleHeight
-            : compact ? 74f : 90f;
-        DrawFittedText(
-            graphics,
-            item.Request.Title,
-            new RectangleF(
-                padding,
-                titleTop,
-                width - padding * 2,
-                titleHeight),
-            titleSize,
-            operation ? narrow ? 44f : 50f : 44f,
-            FontStyle.Bold,
-            Color.FromArgb(252, 255, 255, 255));
-        if (!string.IsNullOrWhiteSpace(item.Request.Body))
+        var lines = new List<string>();
+        if (body.Length == 0) return lines;
+        using var format = StringFormat.GenericTypographic;
+        var line = new SizeF(width, font.GetHeight(graphics) + 1);
+        foreach (var paragraph in body.ReplaceLineEndings("\n").Split('\n'))
         {
-            var bodyTop = operation
-                ? titleTop + titleHeight - 4f
-                : titleTop + (compact ? 66f : 82f);
-            var bottomReserve = string.IsNullOrWhiteSpace(visual?.Meta)
-                ? operation ? 10f : 16f
-                : compact ? 58f : 68f;
-            var bodyHeight = Math.Max(0, height - bodyTop - bottomReserve);
-            var bodyBounds = new RectangleF(
-                padding,
-                bodyTop,
-                width - padding * 2,
-                bodyHeight);
-            var bodyColor = Color.FromArgb(239, 246, 252, 254);
-            if (operation)
+            var remaining = paragraph.AsSpan();
+            do
             {
-                DrawFittedText(
-                    graphics,
-                    item.Request.Body!,
-                    bodyBounds,
-                    narrow ? 30f : 34f,
-                    narrow ? 25f : 28f,
-                    FontStyle.Bold,
-                    bodyColor);
-            }
-            else
-            {
-                DrawWrappedText(
-                    graphics,
-                    item.Request.Body!,
-                    bodyBounds,
-                    compact
-                        ? 38f
-                        : (float)item.Policy.Typography.BodyPx,
-                    FontStyle.Bold,
-                    bodyColor);
-            }
+                graphics.MeasureString(remaining, font, line, format, out var fit, out _);
+                if (fit <= 0) fit = remaining.Length;
+                if (fit < remaining.Length)
+                {
+                    var pause = remaining[..fit].LastIndexOfAny("，。！？；、");
+                    if (pause >= fit * .7f) fit = pause + 1;
+                }
+                lines.Add(remaining[..fit].TrimEnd().ToString());
+                remaining = remaining[fit..].TrimStart();
+            } while (!remaining.IsEmpty);
+        }
+        return lines;
+    }
+
+    private void DrawLine(Graphics graphics, string text, Font font, Brush brush,
+        float x, float baseline, int available, double progress)
+    {
+        var overflow = WidthOf(graphics, text, font) - available;
+        if (overflow <= 0)
+        {
+            DrawAt(graphics, text, font, brush, x, baseline);
+            return;
         }
 
-        if (!string.IsNullOrWhiteSpace(visual?.Meta))
+        HasScrollingText = true;
+        var state = graphics.Save();
+        graphics.SetClip(new RectangleF(x - 2, baseline - font.Size, available + 4, font.Size * 1.3f));
+        var offset = (float)MarqueeMotion.OffsetForLine(overflow, progress);
+        DrawAt(graphics, text, font, brush, x - offset, baseline);
+        graphics.Restore(state);
+    }
+
+    private static void DrawAt(Graphics graphics, string text, Font font, Brush brush, float x, float baseline)
+    {
+        using var family = font.FontFamily;
+        using var format = StringFormat.GenericTypographic;
+        var ascent = font.Size * family.GetCellAscent(font.Style) / family.GetEmHeight(font.Style);
+        graphics.DrawString(text, font, brush, x, baseline - ascent, format);
+    }
+
+    private static void DrawCentered(Graphics graphics, string text, Font font, Brush brush, RectangleF bounds)
+    {
+        using var format = new StringFormat(StringFormat.GenericTypographic);
+        format.Alignment = StringAlignment.Center;
+        format.LineAlignment = StringAlignment.Center;
+        graphics.DrawString(text, font, brush, bounds, format);
+    }
+
+    private static void DrawGlass(Graphics graphics, int width, int height)
+    {
+        var bounds = new RectangleF(1.3f, 1.3f, width - 2.6f, height - 2.6f);
+        using var path = RoundedRectangle(bounds, 41);
+        using var glass = new LinearGradientBrush(bounds, Color.White, Color.White, 26, true)
         {
-            var metaHeight = compact ? 38f : 52f;
-            var metaBottomMargin = compact ? 13f : 10f;
-            DrawText(
-                graphics,
-                visual.Meta!,
-                new RectangleF(
-                    padding,
-                    height - metaHeight - metaBottomMargin,
-                    width - padding * 2,
-                    metaHeight),
-                compact ? 25 : (float)item.Policy.Typography.MetaPx,
-                FontStyle.Regular,
-                Color.FromArgb(214, 221, 239, 243));
+            InterpolationColors = new ColorBlend
+            {
+                Colors = [Color.FromArgb(145, 255, 255, 248), Color.FromArgb(175, 255, 254, 245),
+                    Color.FromArgb(153, 250, 255, 249)],
+                Positions = [0, .64f, 1],
+            },
+        };
+        graphics.FillPath(glass, path);
+        using var rim = new LinearGradientBrush(bounds,
+            Color.FromArgb(31, 255, 255, 255), Color.FromArgb(60, 255, 255, 250), 84);
+        using var edge = new Pen(rim, 2.6f);
+        graphics.DrawPath(edge, path);
+    }
+
+    private void DrawIcon(Graphics graphics, OverlayRequest request, CardText text, int height)
+    {
+        if (request.Kind is OverlayKind.GameActive or OverlayKind.GameSummary or
+            OverlayKind.MediaActive or OverlayKind.MediaTrackChange)
+        {
+            var size = text.Left == 203 ? 150 : 124;
+            var bounds = new RectangleF(size == 150 ? 21 : 24, (height - size) / 2f, size, size);
+            if (TryDrawArtwork(graphics, request.Visual?.ArtworkPath, bounds)) return;
+        }
+
+        var state = graphics.Save();
+        graphics.TranslateTransform((text.Left - 104) / 2f, (height - 104) / 2f);
+        using var green = new SolidBrush(Green);
+        if (request.Kind == OverlayKind.AiPending)
+        {
+            graphics.FillEllipse(green, 2, 2, 100, 100);
+            using var stroke = new Pen(Color.White, 9) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            graphics.DrawBezier(stroke, 33, 38, 33, 13, 83, 18, 69, 46);
+            graphics.DrawLines(stroke, new Point[] { new(69, 46), new(52, 58), new(52, 64) });
+            graphics.FillEllipse(Brushes.White, 47, 77, 10, 10);
+        }
+        else
+        {
+            var bounds = new RectangleF(0, 0, 104, 104);
+            using var tile = RoundedRectangle(bounds, 25);
+            using var wash = new LinearGradientBrush(bounds, Color.FromArgb(19, 185, 102),
+                Green, LinearGradientMode.Vertical);
+            graphics.FillPath(wash, tile);
+            using var edge = new Pen(Color.FromArgb(50, Color.White), 2);
+            graphics.DrawPath(edge, tile);
+            DrawBadge(graphics, request, green, bounds);
+        }
+        graphics.Restore(state);
+    }
+
+    private static void DrawBadge(Graphics graphics, OverlayRequest request, Brush green, RectangleF bounds)
+    {
+        var glyph = request.Kind switch
+        {
+            OverlayKind.MediaActive or OverlayKind.MediaTrackChange => "\uE8D6",
+            OverlayKind.GameActive or OverlayKind.GameSummary => "\uE7FC",
+            OverlayKind.DeviceOrNetwork => request.EventId == "audio-device" ? "\uE767" : "\uE701",
+            OverlayKind.PhoneCall => "\uE717",
+            OverlayKind.PhoneTransfer => "\uE895",
+            OverlayKind.PhoneConnection => "\uE8EA",
+            _ => null,
+        };
+        if (glyph is not null)
+        {
+            using var symbols = new Font("Segoe MDL2 Assets", 61, GraphicsUnit.Pixel);
+            DrawCentered(graphics, glyph, symbols, Brushes.White, bounds);
+            return;
+        }
+
+        var app = request.Visual?.Subtitle?.Trim();
+        if (IsWeChat(app))
+        {
+            graphics.FillEllipse(Brushes.White, 12, 15, 62, 50);
+            graphics.FillPolygon(Brushes.White, new Point[] { new(19, 69), new(23, 54), new(36, 59) });
+            using var border = new Pen(Green, 3.5f);
+            graphics.FillEllipse(Brushes.White, 42, 43, 50, 42);
+            graphics.DrawEllipse(border, 40.5f, 41.5f, 53, 45);
+            graphics.FillPolygon(Brushes.White, new Point[] { new(86, 88), new(83, 74), new(72, 79) });
+            foreach (var (x, y) in new[] { (33, 34), (54, 34), (59, 60), (75, 60) })
+            {
+                graphics.FillEllipse(green, x - 3, y - 3, 6, 6);
+            }
+        }
+        else if (!string.IsNullOrEmpty(app) && app.Length <= 4 &&
+            app != request.Title && app is not ("手机" or "邮件" or "邮箱" or "短信"))
+        {
+            using var font = UiFont(app.Length switch { 1 => 60, 2 => 39, _ => 34 }, true);
+            var label = app.Length > 2 ? app.Insert(2, "\n") : app;
+            DrawCentered(graphics, label, font, Brushes.White, bounds);
+        }
+        else
+        {
+            using var envelope = RoundedRectangle(new RectangleF(16, 26, 72, 52), 9);
+            graphics.FillPath(Brushes.White, envelope);
+            using var pen = new Pen(Green, 3.7f) { LineJoin = LineJoin.Round };
+            graphics.DrawLines(pen, new Point[] { new(15, 31), new(52, 58), new(89, 31) });
+            graphics.DrawLine(pen, 16, 74, 43, 52);
+            graphics.DrawLine(pen, 88, 74, 61, 52);
         }
     }
 
@@ -586,6 +469,7 @@ internal sealed class CrystalCardWindow : IDisposable
             return false;
         }
 
+        var state = graphics.Save();
         try
         {
             if (!string.Equals(
@@ -600,11 +484,13 @@ internal sealed class CrystalCardWindow : IDisposable
                 cachedArtworkPath = path;
             }
 
-            var state = graphics.Save();
             using var clip = RoundedRectangle(destination, 24);
             graphics.SetClip(clip);
-            graphics.DrawImage(cachedArtwork!, destination);
-            graphics.Restore(state);
+            var image = cachedArtwork!;
+            var size = Math.Min(image.Width, image.Height);
+            var crop = new RectangleF((image.Width - size) / 2f, (image.Height - size) / 2f, size, size);
+            graphics.DrawImage(image, destination, crop, GraphicsUnit.Pixel);
+            graphics.ResetClip();
             using var edge = new Pen(
                 Color.FromArgb(114, 229, 255, 255),
                 1.2f);
@@ -618,161 +504,10 @@ internal sealed class CrystalCardWindow : IDisposable
             cachedArtworkPath = null;
             return false;
         }
-    }
-
-    private static void DrawText(
-        Graphics graphics,
-        string text,
-        RectangleF bounds,
-        float size,
-        FontStyle style,
-        Color fill,
-        StringAlignment alignment = StringAlignment.Near,
-        bool wrap = false)
-    {
-        using var font = UiFont(size, style);
-        using var outline = new SolidBrush(
-            Color.FromArgb(176, 0, 34, 31));
-        using var shadow = new SolidBrush(Color.FromArgb(150, 0, 8, 12));
-        using var brush = new SolidBrush(fill);
-        using var format = Typographic();
-        format.Alignment = alignment;
-        format.LineAlignment = StringAlignment.Center;
-        format.Trimming = StringTrimming.EllipsisCharacter;
-        if (!wrap)
+        finally
         {
-            format.FormatFlags |= StringFormatFlags.NoWrap;
+            graphics.Restore(state);
         }
-
-        var outlineOffset = Math.Clamp(size * 0.045f, 1.4f, 3f);
-        DrawTextOutline(
-            graphics,
-            text,
-            font,
-            outline,
-            bounds,
-            format,
-            outlineOffset);
-        var shadowBounds = bounds;
-        shadowBounds.Offset(outlineOffset, outlineOffset + 0.7f);
-        graphics.DrawString(text, font, shadow, shadowBounds, format);
-        graphics.DrawString(text, font, brush, bounds, format);
-    }
-
-    private static float MeasureWrappedText(
-        Graphics graphics,
-        string text,
-        float width,
-        float size,
-        FontStyle style)
-    {
-        using var font = UiFont(size, style);
-        using var format = Typographic();
-        format.Trimming = StringTrimming.None;
-        var measured = graphics.MeasureString(
-            text,
-            font,
-            new SizeF(Math.Max(1, width), 10_000),
-            format);
-        return Math.Max(size * 1.22f, measured.Height);
-    }
-
-    private static float MeasureLineHeight(
-        Graphics graphics,
-        string text,
-        float width,
-        float size,
-        FontStyle style)
-    {
-        using var font = UiFont(size, style);
-        using var format = Typographic();
-        format.FormatFlags |= StringFormatFlags.NoWrap;
-        format.Trimming = StringTrimming.None;
-        var measured = graphics.MeasureString(
-            text,
-            font,
-            new SizeF(Math.Max(1, width), 10_000),
-            format);
-        return Math.Max(size * 1.22f, measured.Height);
-    }
-
-    private static void DrawWrappedText(
-        Graphics graphics,
-        string text,
-        RectangleF bounds,
-        float size,
-        FontStyle style,
-        Color fill)
-    {
-        using var font = UiFont(size, style);
-        using var outline = new SolidBrush(
-            Color.FromArgb(170, 0, 38, 30));
-        using var shadow = new SolidBrush(Color.FromArgb(142, 0, 13, 8));
-        using var brush = new SolidBrush(fill);
-        using var format = Typographic();
-        format.Trimming = StringTrimming.None;
-        format.LineAlignment = StringAlignment.Near;
-        var outlineOffset = Math.Clamp(size * 0.045f, 1.4f, 3f);
-        DrawTextOutline(
-            graphics,
-            text,
-            font,
-            outline,
-            bounds,
-            format,
-            outlineOffset);
-        var shadowBounds = bounds;
-        shadowBounds.Offset(outlineOffset, outlineOffset + 0.7f);
-        graphics.DrawString(text, font, shadow, shadowBounds, format);
-        graphics.DrawString(text, font, brush, bounds, format);
-    }
-
-    private static void DrawTextOutline(
-        Graphics graphics,
-        string text,
-        Font font,
-        Brush brush,
-        RectangleF bounds,
-        StringFormat format,
-        float offset)
-    {
-        var shifted = bounds;
-        shifted.Offset(-offset, 0);
-        graphics.DrawString(text, font, brush, shifted, format);
-        shifted = bounds;
-        shifted.Offset(offset, 0);
-        graphics.DrawString(text, font, brush, shifted, format);
-        shifted = bounds;
-        shifted.Offset(0, -offset);
-        graphics.DrawString(text, font, brush, shifted, format);
-        shifted = bounds;
-        shifted.Offset(0, offset);
-        graphics.DrawString(text, font, brush, shifted, format);
-    }
-
-    private static double NotificationScrollProgress(
-        DateTimeOffset scrollStartedAt,
-        DateTimeOffset now)
-    {
-        var elapsed = Math.Max(
-            0,
-            (now - scrollStartedAt).TotalSeconds);
-        return MarqueeMotion.NotificationProgress(elapsed);
-    }
-
-    private static double AmbientMarqueeProgress(DateTimeOffset now)
-    {
-        const double periodSeconds = 16;
-        var phase = (now.ToUnixTimeMilliseconds() / 1000d) %
-            periodSeconds;
-        return phase switch
-        {
-            < 2 => 0,
-            < 7 => (phase - 2) / 5,
-            < 9 => 1,
-            < 14 => 1 - (phase - 9) / 5,
-            _ => 0,
-        };
     }
 
     private static float SmoothHeldProgress(double value)
@@ -791,91 +526,6 @@ internal sealed class CrystalCardWindow : IDisposable
         var normalized = (float)((progress - 0.16) / 0.68);
         return normalized * normalized * (3 - 2 * normalized);
     }
-
-    private static void DrawFittedText(
-        Graphics graphics,
-        string text,
-        RectangleF bounds,
-        float preferredSize,
-        float minimumSize,
-        FontStyle style,
-        Color fill,
-        StringAlignment alignment = StringAlignment.Near)
-    {
-        using var preferred = UiFont(preferredSize, style);
-        using var format = Typographic();
-        format.FormatFlags |= StringFormatFlags.NoWrap;
-        var measured = graphics.MeasureString(
-            text,
-            preferred,
-            new SizeF(float.MaxValue, bounds.Height),
-            format).Width;
-        var size = measured <= bounds.Width || measured <= 0
-            ? preferredSize
-            : Math.Max(
-                minimumSize,
-                preferredSize * bounds.Width / measured);
-        DrawText(
-            graphics,
-            text,
-            bounds,
-            size,
-            style,
-            fill,
-            alignment);
-    }
-
-    private static void DrawScrollingText(
-        Graphics graphics,
-        string text,
-        RectangleF bounds,
-        float size,
-        FontStyle style,
-        Color fill,
-        double lineProgress)
-    {
-        using var font = UiFont(size, style);
-        using var format = Typographic();
-        format.FormatFlags |= StringFormatFlags.NoWrap;
-        var textWidth = graphics.MeasureString(
-            text,
-            font,
-            new SizeF(float.MaxValue, bounds.Height),
-            format).Width;
-        var overflow = textWidth - bounds.Width;
-        if (overflow <= 8)
-        {
-            DrawText(graphics, text, bounds, size, style, fill);
-            return;
-        }
-
-        var offset = (float)MarqueeMotion.OffsetForLine(
-            overflow,
-            lineProgress);
-        var state = graphics.Save();
-        graphics.SetClip(bounds);
-        DrawText(
-            graphics,
-            text,
-            new RectangleF(
-                bounds.X - offset,
-                bounds.Y,
-                textWidth + 12,
-                bounds.Height),
-            size,
-            style,
-            fill);
-        graphics.Restore(state);
-    }
-
-    private static Font UiFont(float size, FontStyle style) =>
-        new("Microsoft YaHei UI", size, style, GraphicsUnit.Pixel);
-
-    private static StringFormat Typographic() =>
-        new(StringFormat.GenericTypographic)
-        {
-            Trimming = StringTrimming.EllipsisCharacter,
-        };
 
     private static GraphicsPath RoundedRectangle(
         RectangleF bounds,
@@ -960,180 +610,6 @@ internal sealed class CrystalCardWindow : IDisposable
             NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow);
         _ = NativeMethods.ShowWindow(hwnd, NativeMethods.SwShowNoActivate);
     }
-
-    internal static PixelRect ResolveCardRect(
-        OverlayItem item,
-        PixelRect maximum)
-    {
-        if (item.Policy.VisualTier ==
-            OverlayVisualTier.StackedNotification)
-        {
-            var notificationHeight = MeasureNotificationCardHeight(
-                item,
-                maximum.Width,
-                maximum.Height);
-            return new PixelRect(
-                maximum.X,
-                maximum.Bottom - notificationHeight,
-                maximum.Width,
-                notificationHeight);
-        }
-
-        var desired = item.Request.Kind switch
-        {
-            OverlayKind.MediaActive => (Width: 820, Height: 176),
-            OverlayKind.GameActive => (Width: 980, Height: 240),
-            OverlayKind.DeviceOrNetwork => (Width: 940, Height: 260),
-            OverlayKind.MediaTrackChange => (Width: 940, Height: 210),
-            OverlayKind.GameSummary => (Width: 1180, Height: 400),
-            OverlayKind.PhoneVerificationCode =>
-                (Width: 860, Height: 220),
-            _ => (Width: maximum.Width, Height: maximum.Height),
-        };
-        var width = Math.Min(maximum.Width, desired.Width);
-        var height = Math.Min(maximum.Height, desired.Height);
-        return new PixelRect(
-            maximum.X,
-            maximum.Bottom - height,
-            width,
-            height);
-    }
-
-    private static int MeasureNotificationCardHeight(
-        OverlayItem item,
-        int width,
-        int maximumHeight)
-    {
-        using var bitmap = new Bitmap(1, 1, PixelFormat.Format32bppArgb);
-        using var graphics = Graphics.FromImage(bitmap);
-        ConfigureGraphics(graphics);
-        var sizing = NotificationSizing(width, maximumHeight);
-        var padding = sizing.Padding;
-        var contentWidth = Math.Max(1, width - padding * 2);
-        var titleHeight = MeasureLineHeight(
-            graphics,
-            item.Request.Title,
-            contentWidth,
-            sizing.TitleSize,
-            FontStyle.Bold);
-        var preferredBodyLineHeight = MeasureWrappedText(
-            graphics,
-            "字",
-            contentWidth,
-            sizing.BodySize,
-            FontStyle.Regular);
-        var bodyHeight = string.IsNullOrWhiteSpace(item.Request.Body)
-            ? 0
-            : MeasureWrappedText(
-                graphics,
-                item.Request.Body!,
-                contentWidth,
-                sizing.BodySize,
-                FontStyle.Regular);
-        var visibleBodyHeight = Math.Min(
-            bodyHeight,
-            preferredBodyLineHeight *
-            NotificationBodyLayout.DefaultVisibleLines);
-        var desired = (int)Math.Ceiling(
-            sizing.HeaderHeight +
-            titleHeight +
-            (bodyHeight > 0
-                ? sizing.TitleBodyGap + visibleBodyHeight
-                : 0) +
-            sizing.BottomReserve);
-        var minimum = Math.Min(190, maximumHeight);
-        return Math.Clamp(desired, minimum, maximumHeight);
-    }
-
-    private static NotificationCardSizing NotificationSizing(
-        int width,
-        int height)
-    {
-        var narrow = width < 900;
-        // Three stacked notifications are compressed to roughly 230–240px;
-        // both heights need the compact geometry to retain two body lines.
-        var shortCard = height <= 240;
-        return shortCard
-            ? new(
-                Padding: 28,
-                TitleSize: 44,
-                BodySize: 36,
-                HeaderHeight: 52,
-                TitleBodyGap: 8,
-                BottomReserve: 12,
-                Narrow: narrow)
-            : narrow
-                ? new(
-                    Padding: 32,
-                    TitleSize: 50,
-                    BodySize: 40,
-                    HeaderHeight: 56,
-                    TitleBodyGap: 10,
-                    BottomReserve: 16,
-                    Narrow: true)
-                : new(
-                    Padding: 42,
-                    TitleSize: 52,
-                    BodySize: 42,
-                    HeaderHeight: 58,
-                    TitleBodyGap: 10,
-                    BottomReserve: 16,
-                    Narrow: false);
-    }
-
-    private readonly record struct NotificationCardSizing(
-        float Padding,
-        float TitleSize,
-        float BodySize,
-        float HeaderHeight,
-        float TitleBodyGap,
-        float BottomReserve,
-        bool Narrow);
-
-    private static Color ParseColor(string? value, Color fallback)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return fallback;
-        }
-
-        var text = value.TrimStart('#');
-        return text.Length == 6 &&
-               int.TryParse(
-                   text,
-                   System.Globalization.NumberStyles.HexNumber,
-                   null,
-                   out var rgb)
-            ? Color.FromArgb(
-                244,
-                (rgb >> 16) & 0xff,
-                (rgb >> 8) & 0xff,
-                rgb & 0xff)
-            : fallback;
-    }
-
-    private static string KindLabel(OverlayKind kind) => kind switch
-    {
-        OverlayKind.Glance => "抬眼总览",
-        OverlayKind.GameActive => "游戏进行中",
-        OverlayKind.GameSummary => "本次游戏",
-        OverlayKind.DeviceOrNetwork => "设备状态",
-        OverlayKind.PhoneConnection => "手机连接",
-        OverlayKind.PhoneNotification => "手机通知",
-        OverlayKind.PhoneDynamic => "手机动态",
-        OverlayKind.PhoneVerificationCode => "验证码",
-        OverlayKind.PhoneCall => "来电",
-        OverlayKind.PhoneTransfer => "跨设备传输",
-        _ => "HS2",
-    };
-
-    private static string SourceName(OverlaySource source) => source switch
-    {
-        OverlaySource.NetEase => "网易云音乐",
-        OverlaySource.Steam => "STEAM",
-        OverlaySource.PhoneBridge => "手机桥",
-        _ => "WINDOWS",
-    };
 
     public void Dispose()
     {
