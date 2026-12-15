@@ -22,6 +22,18 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def project_readings(snapshot):
+    trust = snapshot.get("trust", {})
+    missing, stale = trust.get("missing_count"), trust.get("stale_count")
+    fps, weather = (snapshot.get(name, {}).get("status") for name in ("fps", "weather"))
+    return {
+        "readings": {"text": f"缺 {missing} 类／过期 {stale} 类", "missing": missing, "stale": stale}
+                    if missing is not None and stale is not None else None,
+        "fps_status": {"active": "在更新", "stale": "已过期", "waiting_frames": "未收到前台帧"}.get(fps, fps),
+        "weather_status": {"active": "在更新", "live": "在更新", "stale": "已过期"}.get(weather, weather),
+    }
+
+
 def project_live(snapshot, output):
     heartbeats = (read_json(output / "stream" / name) for name in ("stream-heartbeat.json", "stream-heartbeat-a.json", "stream-heartbeat-b.json"))
     heartbeat = max(heartbeats, key=lambda value: value.get("utc", ""), default={})
@@ -40,15 +52,12 @@ def project_live(snapshot, output):
                "missing": trust.get("missing_count"), "stale": trust.get("stale_count"),
                "fallback": trust.get("fallback_count"), "missing_fields": trust.get("missing_field_count"),
                "self_score": trust.get("score"),
-               "fps_status": {"active": "在更新", "stale": "已过期", "waiting_frames": "未收到前台帧"}.get(snapshot.get("fps", {}).get("status"), snapshot.get("fps", {}).get("status")),
-               "weather_status": {"active": "在更新", "live": "在更新", "stale": "已过期"}.get(snapshot.get("weather", {}).get("status"), snapshot.get("weather", {}).get("status")),
+               **(trust.get("metrics") or project_readings(snapshot)),
                "moves": count if running else None,
                "last_move": (guard.get("HS2LastMoveUtc") or max((r["ObservedAtUtc"] for r in moves), default=None)) if running else None,
                "wallpaper": guard.get("WallpaperLastRestartUtc") if guard.get("WallpaperRestartResult") == "restart-verified" else None,
                "wallpaper_restarts": guard.get("WallpaperRestartCount"),
                "recent_moves": [{"at": r["ObservedAtUtc"], "text": "曲面屏挪窗", "state_text": "已执行"} for r in moves] if running and "RecentActions" in guard else None}
-    metrics["readings"] = {"text": "缺 %s 类／过期 %s 类" % (metrics["missing"], metrics["stale"]),
-                           "missing": metrics["missing"], "stale": metrics["stale"]} if metrics["missing"] is not None and metrics["stale"] is not None else None
     preview = output / "stream/stream-last.png"
     preview_at = datetime.fromtimestamp(preview.stat().st_mtime, timezone.utc).isoformat() if preview.is_file() else None
     metrics["preview"] = {"text": "有一张预览" if preview_at else "没有预览文件", "count": int(preview_at is not None), "generated_at": preview_at}
