@@ -21,7 +21,7 @@ $native::UsePerMonitorV2DpiAwareness()
 
 function Test-ParentAlive {
     try {
-        $parent = Get-Process -Id $ParentProcessId -ErrorAction Stop
+        $parent = [Diagnostics.Process]::GetProcessById($ParentProcessId)
         return [long]$parent.StartTime.ToUniversalTime().Ticks -eq $ParentStartTimeUtcTicks
     }
     catch { return $false }
@@ -39,19 +39,18 @@ function Write-GuardState {
 }
 $script:knownWallpaperClient = $null
 function Get-RunningWallpaperClient {
+    param([array]$Clients)
     # A short-lived CLI process must not look like an engine restart and trigger
     # another play command. Reuse only the same live PID and creation time.
     if ($null -ne $script:knownWallpaperClient) {
         try {
-            $known = Get-Process -Id $script:knownWallpaperClient.Id -ErrorAction Stop
-            if ($known.StartTime.ToUniversalTime().Ticks -eq $script:knownWallpaperClient.StartTicks) {
+            $known = $Clients.Where({ $_.Id -eq $script:knownWallpaperClient.Id }, 'First')
+            if ($known.Count -and $known[0].StartTime.ToUniversalTime().Ticks -eq $script:knownWallpaperClient.StartTicks) {
                 return $script:knownWallpaperClient
             }
         } catch { }
         $script:knownWallpaperClient = $null
     }
-    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    $clients = @(Get-Process -Name wallpaper32,wallpaper64 -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
     if ($clients.Count -ne 1) { return $null }
     try {
         if ([string]::IsNullOrWhiteSpace($clients[0].Path)) { return $null }
@@ -127,6 +126,10 @@ if (-not $held) { $lease.Dispose(); exit 0 }
 $deadline = if ($DurationSeconds -eq 0) { [DateTime]::MaxValue } else { [DateTime]::UtcNow.AddSeconds($DurationSeconds) }
 $lastWriteUtc = [DateTime]::MinValue
 $lastSignature = $null
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$settledWindows = $null
+$retryUtc = [DateTime]::MaxValue
+$resumedAt = [DateTime]::MinValue
 $wallpaperEpisode = ''
 $episodeSince = [DateTime]::UtcNow
 $wallpaperAttempts = 0
@@ -152,20 +155,46 @@ $wallpaperRestartResult = ''
 $wallpaperRestartCount = 0
 try {
     if (Test-Path -LiteralPath $ResultPath) {
-        $previous = Get-Content -Raw -LiteralPath $ResultPath | ConvertFrom-Json
+        $previous = Get-Content -Raw -Encoding UTF8 -LiteralPath $ResultPath | ConvertFrom-Json
         $wallpaperLastRestartUtc = [DateTime]::Parse($previous.WallpaperLastRestartUtc).ToUniversalTime()
         $wallpaperRestartTopology = [string]$previous.WallpaperRestartTopology
         $wallpaperRestartCount = [int]$previous.WallpaperRestartCount
         $wallpaperRestarted = [bool]$previous.WallpaperRestartAttempted -and [long]$previous.WallpaperRecoveryEpoch -eq $ParentStartTimeUtcTicks
         $wallpaperRestartReason = [string]$previous.WallpaperRestartReason
         $wallpaperRestartResult = [string]$previous.WallpaperRestartResult
+        # Replacing only this worker must not send play to an unchanged desktop.
+        if ($previous.Status -eq 'running' -and [long]$previous.WallpaperRecoveryEpoch -eq $ParentStartTimeUtcTicks -and
+            $previous.WallpaperStatus -eq 'play-dispatched' -and $previous.WallpaperLayoutAligned) {
+            $resumedAt = [DateTime]::Parse($previous.ObservedAtUtc).ToUniversalTime()
+        }
     }
 } catch { } # Older state files have no restart history.
 try {
     while ([DateTime]::UtcNow -lt $deadline -and (Test-ParentAlive)) {
         try {
-            $hs2 = Invoke-HS2ExclusiveWindowGuard
-            $vdd = Invoke-VddWindowReturnGuard
+            # Keep the 250 ms sample. Only reuse a plan with no outstanding actions.
+            $monitors = @($native::CaptureMonitors())
+            $windows = @($native::CaptureWindows([int[]]@()))
+            foreach ($window in $windows) { $window.Title = '' } # Neither policy uses titles.
+            $snapshot = ConvertTo-Json -Compress -InputObject ($monitors + @($native::CaptureMonitorIdentities()) + $windows)
+            if ($snapshot -cne $settledWindows -or [DateTime]::UtcNow -ge $retryUtc) {
+                $settledWindows = $null
+                $checked = [DateTime]::UtcNow
+                $hs2 = Invoke-HS2ExclusiveWindowGuard
+                $vdd = Invoke-VddWindowReturnGuard
+                if (-not $hs2.PlannedActions.Count -and -not $vdd.PlannedActions.Count) {
+                    $retryUtc = [DateTime]::MaxValue
+                    # A minimized window can become eligible again without moving.
+                    foreach ($entry in $script:hs2WindowCorrectionHistory.Values) {
+                        $due = @($entry.BackoffUntilUtc, $entry.MinimizedUntilUtc)
+                        foreach ($move in $entry.RecentMovesUtc) { $due += $move.AddSeconds(60) }
+                        foreach ($time in $due) {
+                            if ($time -gt $checked -and $time -lt $retryUtc) { $retryUtc = $time }
+                        }
+                    }
+                    $settledWindows = $snapshot
+                }
+            }
             $totalMoves += @($hs2.AppliedActions).Count + @($vdd.AppliedActions).Count
             $hs2Moves = @($hs2.AppliedActions | Where-Object Action -eq 'Move')
             $hs2TotalMoves += $hs2Moves.Count
@@ -185,10 +214,13 @@ try {
                 }
             }
             if ($recentActions.Count -gt 20) { $recentActions = @($recentActions | Select-Object -Last 20) }
-            $monitors = @($native::CaptureMonitors())
             $topology = Get-WallpaperEngineTopologyFingerprint -Monitors $monitors
             $topology += '|' + ((@($monitors | ForEach-Object { '{0},{1},{2},{3}' -f $_.Left,$_.Top,$_.Right,$_.Bottom } | Sort-Object)) -join ';')
-            $client = Get-RunningWallpaperClient
+            $related = @(Get-Process -Name wallpaper32,wallpaper64,Bubbles,Bubbles.scr -ErrorAction SilentlyContinue |
+                Where-Object { $_.SessionId -eq $session })
+            $clients = @($related.Where({ $_.ProcessName -in 'wallpaper32','wallpaper64' }))
+            $bubbles = $related.Count -gt $clients.Count
+            $client = Get-RunningWallpaperClient -Clients $clients
             $episode = if ($null -eq $client -or $monitors.Count -eq 0) { '' } else { '{0}|{1}' -f $client.Id,$topology }
             $now = [DateTime]::UtcNow
             if ($episode -cne $wallpaperEpisode) {
@@ -196,7 +228,12 @@ try {
                 $episodeSince = $now
                 $wallpaperAttempts = 0
                 $wallpaperNextAttempt = $now.AddSeconds(2)
-                $wallpaperStatus = if ($episode) { 'topology-stabilizing' } else { 'waiting-for-running-engine' }
+                $wallpaperStatus = if (-not $episode) { 'waiting-for-running-engine' }
+                    elseif ($client.StartTicks -le $resumedAt.Ticks -and $topology -ceq $wallpaperRestartTopology) {
+                        $wallpaperAttempts = 1
+                        'play-dispatched'
+                    } else { 'topology-stabilizing' }
+                $resumedAt = [DateTime]::MinValue
                 $wallpaperMismatchSince = [DateTime]::MinValue
             }
             if ($episode -and $wallpaperStatus -cne 'play-dispatched' -and
@@ -222,9 +259,10 @@ try {
             $uiHung = $null -ne $client -and $native::WallpaperUiHung($client.Id)
             if (-not $uiHung) { $wallpaperHungSince = [DateTime]::MinValue }
             elseif ($wallpaperHungSince -eq [DateTime]::MinValue) { $wallpaperHungSince = $now }
-            if ($layoutAligned -or $null -eq $client -or $monitors.Count -eq 0 -or $wallpaperAttempts -eq 0) { $wallpaperMismatchSince = [DateTime]::MinValue }
+            # Bubbles uses a temporary wallpaper layout. Count a fresh 60 s after it exits.
+            if ($bubbles -or $layoutAligned -or $null -eq $client -or $monitors.Count -eq 0 -or $wallpaperAttempts -eq 0) { $wallpaperMismatchSince = [DateTime]::MinValue }
             elseif ($wallpaperMismatchSince -eq [DateTime]::MinValue) { $wallpaperMismatchSince = $now }
-            $processCount = @(Get-Process -Name wallpaper32,wallpaper64 -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId }).Count
+            $processCount = $clients.Count
             if ($processCount -eq 1 -and $null -eq $client) { $processCount = 2 } # Unreadable identity is not a crash.
             if ($processCount -ne 0) { $wallpaperMissingSince = [DateTime]::MinValue }
             elseif ($wallpaperMissingSince -eq [DateTime]::MinValue) { $wallpaperMissingSince = $now }
@@ -240,7 +278,7 @@ try {
                 -MismatchSeconds $(if ($wallpaperMismatchSince -eq [DateTime]::MinValue) { 0 } else { ($now-$wallpaperMismatchSince).TotalSeconds }) `
                 -MissingSeconds $(if ($wallpaperMissingSince -eq [DateTime]::MinValue) { 0 } else { ($now-$wallpaperMissingSince).TotalSeconds }) `
                 -SecondsSinceRestart ($now-$wallpaperLastRestartUtc).TotalSeconds -EpisodeRestarted $wallpaperRestarted
-            $wallpaperLayoutStatus = $decision
+            $wallpaperLayoutStatus = if ($bubbles -and -not $layoutAligned -and $decision -eq 'healthy') { 'screensaver' } else { $decision }
             if ($decision -in @('hung','mismatch','crashed','driver-recovered')) {
                 $wallpaperRestarted = $true; $wallpaperLastRestartUtc = $now; $wallpaperRestartCount++
                 $wallpaperRestartReason = $decision
