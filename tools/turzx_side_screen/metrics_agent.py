@@ -482,8 +482,8 @@ def _assemble_snapshot(
     if "fps" not in values:
         failure = next((error["error"] for error in errors if error["component"] == "fps"), None)
         fps.update(status="error" if failure else "connecting", detail=failure)
-    frames = fps.pop("_frame_samples", ())
     game_reading = _align_displayed_fps(fps, snapshot["foreground_app"])
+    frames = fps.pop("_frame_samples", ())
     _update_game_average(fps, game_reading)
     _frame_history(fps, frames, now_dt)
     # The overlay can supply live FPS even when the separate frame-time read failed.
@@ -2504,9 +2504,8 @@ async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
                        public.frame_window(h.measurement_quality, h.average_fps, h.fps_capture_status,
                                            h.current_fps, h.frametime_jitter) AS average_fps,
                        h.one_percent_low_fps,
-                       h.frametime_ms,
                        ARRAY(
-                           SELECT ROW(p.timestamp, p.frametime_ms,
+                           SELECT ROW(p.timestamp, public.frame_peak_ms(p.measurement_quality, p.frametime_ms),
                                       p.measurement_quality->'frame_source'->>'pid'
                                         = h.measurement_quality->'frame_source'->>'pid'
                                       AND p.measurement_quality->'frame_source'->>'foreground_match'
@@ -2590,7 +2589,7 @@ def _update_game_average(fps: dict[str, Any], reading: tuple[int, Any] | None) -
 
 
 def _frame_history(fps, frames, now):
-    # Use recorded times, not the 1 Hz display loop or a reciprocal of displayed FPS.
+    # Recorded batch peaks, aligned to the current process and actual sample time.
     history = [None] * 60
     if fps.get("status") == "active" and fps.get("frame_time_ms") is not None:
         for stamp, value, same_source in frames:
@@ -2631,12 +2630,13 @@ def _align_displayed_fps(fps: dict[str, Any], app: dict[str, Any]) -> tuple[int,
         if age <= 1:
             fps["is_foreground_game"] = True
         if not same_row or fps["status"] == "stale" or current is None:
+            fps.pop("_frame_samples", None)
             fps.update(average=None, low_1_percent=None, frame_time_ms=None)
         status = "active" if current is not None else "waiting_frames"
-        fps.update(current=current, source="timeaudit_overlay", status=status,
+        fps.update(current=current, frame_time_ms=round(1000 / current, 1) if current else None, source="timeaudit_overlay", status=status,
                    capture_status=status, capture_detail="game_displayed_fps",
                    frame_origin="前台画面", sample_age_seconds=age,
-                   detail="前台游戏实际显示帧率" if current is not None else "等待前台游戏的显示帧")
+                   detail="前台游戏最近一秒帧率" if current is not None else "等待前台游戏出帧")
         return (pid, tick) if current is not None else None
     if game_sample and live is None and same_row:
         age = _sample_age_seconds(sampled_at)
@@ -2688,7 +2688,7 @@ def read_fps_snapshot() -> dict[str, Any]:
     current = _positive_float_or_none(timeaudit.get("current_fps"))
     average = _positive_float_or_none(timeaudit.get("average_fps"))
     low_1_percent = _positive_float_or_none(timeaudit.get("one_percent_low_fps"))
-    frame_time = _positive_float_or_none(timeaudit.get("frametime_ms"))
+    frame_time = round(1000 / current, 1) if current else None
     base.update(
         {
             "current": current,
