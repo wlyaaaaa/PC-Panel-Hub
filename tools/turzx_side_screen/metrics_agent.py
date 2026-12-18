@@ -3817,7 +3817,9 @@ class NetworkLatencySampler:
         try:
             ping_ms = _round_float_or_none(self._read_ping_ms())
         except Exception:
-            ping_ms = None
+            with self._lock:
+                self._refreshing = False
+            return  # Failure to run the probe is not a missing reply.
         completed_at = self._now()
         observed_at = self._wall_time()
         with self._lock:
@@ -3869,34 +3871,24 @@ def _network_jitter(history: deque[float]) -> float:
 
 
 def _read_ping_ms() -> float | None:
-    target = _network_ping_target()
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    address = int.from_bytes(socket.inet_aton(socket.gethostbyname(_network_ping_target())), "little")
+    api = ctypes.WinDLL("iphlpapi", use_last_error=True)
+    api.IcmpCreateFile.restype = wintypes.HANDLE
+    api.IcmpCloseHandle.argtypes = (wintypes.HANDLE,)
+    api.IcmpSendEcho.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.WORD,
+                                ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD)
+    handle = api.IcmpCreateFile()
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    payload, reply = ctypes.create_string_buffer(32), (wintypes.DWORD * 128)()
     try:
-        result = subprocess.run(
-            ["ping", "-n", "1", "-w", "1000", target],
-            capture_output=True,
-            text=True,
-            encoding="mbcs" if os.name == "nt" else "utf-8",
-            errors="replace",
-            timeout=1.5,
-            creationflags=creationflags,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    return _parse_ping_ms(result.stdout)
-
-
-def _parse_ping_ms(output: str) -> float | None:
-    match = re.search(r"(?:time|时间)\s*[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", output, re.IGNORECASE)
-    if match:
-        return _round_float_or_none(match.group(1))
-    match = re.search(r"(?:Average|平均)\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ms", output, re.IGNORECASE)
-    if match:
-        return _round_float_or_none(match.group(1))
-    return None
+        count = api.IcmpSendEcho(handle, address, payload, 32, None, reply, ctypes.sizeof(reply), 1000)
+        if not count and (status := ctypes.get_last_error()) not in {11002, 11003, 11010}:
+            raise ctypes.WinError(status)
+        # ICMP_ECHO_REPLY starts with address, status and round trip time (ms).
+        return float(reply[2]) if count and not reply[1] else None
+    finally:
+        api.IcmpCloseHandle(handle)
 
 
 def _network_ping_target() -> str:
