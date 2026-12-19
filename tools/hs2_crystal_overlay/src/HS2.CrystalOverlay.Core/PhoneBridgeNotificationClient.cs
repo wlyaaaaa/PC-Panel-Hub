@@ -10,6 +10,7 @@ public sealed class PhoneBridgeNotificationClient(
     TimeSpan? retryDelay = null)
 {
     private const string ConnectionEventId = "phone-bridge-connection";
+    private const string RingingId = "phone-bridge-ringing";
     private static readonly TimeSpan Retention = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan BatteryMaximumAge = TimeSpan.FromSeconds(15);
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -21,6 +22,7 @@ public sealed class PhoneBridgeNotificationClient(
         new(StringComparer.Ordinal);
     private uint nextId;
     private bool? connected;
+    private bool ringing;
     private PhoneBatteryReading? battery;
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -67,6 +69,18 @@ public sealed class PhoneBridgeNotificationClient(
                             SetConnected(message.Status == "connected");
                             AcceptBattery(message.Battery);
                         }
+                        else if (helloReceived && message?.Kind == "call")
+                        {
+                            // A verified ringing state takes precedence over text such as “广告推销”.
+                            if (message.Status == "ringing")
+                            {
+                                ringing = true;
+                                publish(OverlayRequest.Active(RingingId, OverlayKind.PhoneCall,
+                                    OverlaySource.PhoneBridge, message.Title ?? "来电", message.Text,
+                                    visual: new OverlayVisualData(Eyebrow: "手机来电 / CALL", AccentHex: "#00A650")));
+                            }
+                            else if (message.Status == "ended") ClearCall();
+                        }
                         else if (helloReceived && message?.Kind == "notification")
                         {
                             Accept(message);
@@ -86,7 +100,14 @@ public sealed class PhoneBridgeNotificationClient(
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-        finally { ClearBattery(); }
+        finally { ClearCall(); ClearBattery(); }
+    }
+
+    private void ClearCall()
+    {
+        if (!ringing) return;
+        ringing = false;
+        publish(OverlayRequest.End(RingingId, OverlayKind.PhoneCall, OverlaySource.PhoneBridge));
     }
 
     private static BridgeMessage? Parse(string line)
@@ -132,7 +153,7 @@ public sealed class PhoneBridgeNotificationClient(
 
     private void SetConnected(bool value)
     {
-        if (!value) ClearBattery();
+        if (!value) { ClearCall(); ClearBattery(); }
         if (connected == value) return;
         connected = value;
         publish(value
