@@ -31,7 +31,7 @@ FPS is optional TimeAudit data. Supply `TIMEAUDIT_DSN`, or both
 missing credentials leave that source unavailable. The panel reads this source
 only and does not store the database password. Install TimeAudit's
 `frame_minutes.sql` for `public.frame_rate` and `public.frame_window`. Run the collector
-in the same Windows session as the game overlay for its live displayed count.
+in the same Windows session as the game overlay for its live submission count and batch timestamp.
 
 The recommended startup path is a Windows Scheduled Task:
 

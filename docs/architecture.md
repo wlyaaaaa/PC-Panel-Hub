@@ -33,18 +33,21 @@ PC Panel Hub is intentionally split into small local processes:
      Read errors, unavailable GPU telemetry and stale samples remain distinct.
      The FPS worker reuses one read connection, discards it on errors and
      reconnects on the next refresh. The database rate comes from TimeAudit's
-     `public.frame_rate`. It uses the game's displayed FPS when recorded and
-     multi-frame measurements for legacy or non-game samples. The card keeps
-     the hardware row's foreground, background wallpaper or unknown attribution.
-   - At publication the large game number reads the overlay's existing
-     `TimeAuditGameDisplayedFPS` mapping, which updates faster than the database.
-     Only a matching foreground PID and a reading at most one second old count.
-     A missing display count or a switch away clears the game reading. If the
-     mapping cannot be opened, a matching game sample from the database has
-     the same one-second limit. The game average uses at least two distinct
-     display readings from the current foreground run over the last ten
-     seconds. It resets on a switch or a missing reading. Other averages use
-     `public.frame_window`. Frame time and 1% low require a matching fresh row.
+     `public.frame_rate`. The card keeps the hardware row's foreground,
+     background wallpaper or unknown attribution.
+   - The large game number reads the existing `TimeAuditGameDisplayedFPS`
+     mapping at publication. Its first 16 bytes hold PID, acquisition tick and
+     full-precision FPS. The next 28 bytes hold the Unix endpoint, ten-second
+     average, 1% low and write sequence. Use an unchanged even sequence.
+     TimeAudit counts submitted frames (including generated frames) over the
+     same measured interval it archives. A confirmed zero remains zero.
+     A missing reading or focus change clears the game number. Both the
+     mapping and database fallback require the foreground PID and a sample
+     no more than one second old. Only use the fallback if the mapping cannot
+     be opened. The collector computes the game average from total frames
+     divided by total elapsed time for at least two consecutive whole batches
+     ending in the last ten seconds. Repainting never adds another sample.
+     Other averages use `public.frame_window`. Frame time is unavailable at zero FPS.
    - Publishes the live projection and writes data trust diagnostics to
      `out\data-trust.jsonl` on a separate worker that picks up the latest generation.
 
