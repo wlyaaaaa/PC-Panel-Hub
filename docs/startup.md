@@ -160,8 +160,8 @@ and `secondary verified` as separate states. Native Active uses L-Connect read-b
 only and never requires an AD23 device. The later secondary phase requires both
 the L-Connect mode read-back and two consecutive healthy AD23 Windows-display
 samples with the same saved hub/display/LED binding. If that promotion fails, the
-watchdog immediately asks for native Active again, stops any stale overlay, and
-holds that bright native state for the remainder of the watchdog process. It does
+watchdog keeps the requested secondary mode, stops any stale overlay, and
+waits for Windows to restore the display topology. It does
 not retry the Secondary transition on a timer, restart a USB hub, remove a device,
 or run a PnP scan. The sole service-level exception is one L-Connect restart after
 the 120-second startup grace when the previously bound 8091 hub has a physically
