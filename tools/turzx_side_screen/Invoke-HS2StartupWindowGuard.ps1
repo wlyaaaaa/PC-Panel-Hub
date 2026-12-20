@@ -89,6 +89,10 @@ function Resume-ExistingWallpaper {
     $shell = $null
     try {
         $shell = Get-WallpaperDesktopShell
+        $target = Get-Process -Id $Client.Id -ErrorAction SilentlyContinue
+        if ($null -eq $target -or $target.StartTime.ToUniversalTime().Ticks -ne $Client.StartTicks) {
+            return 'waiting-for-running-engine'
+        }
         $shell.ShellExecute($Client.Path, '-control play', (Split-Path -Parent $Client.Path), 'open', 0)
         return 'play-dispatched'
     }
@@ -98,28 +102,20 @@ function Resume-ExistingWallpaper {
     }
 }
 
-function Restart-WallpaperEngine {
-    param([AllowNull()]$Client)
+function Restart-WallpaperAfterDriverRecovery {
+    param([Parameter(Mandatory=$true)]$Client)
     $shell = $null
     try {
         $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
         $targets = @(Get-Process -Name wallpaper32,wallpaper64 -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
-        if ($targets.Count -eq 0) {
-            if ((Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\WallpaperEngine' -Name faultyShutdown) -ne 1) { return 'restart-manual-exit' }
-            $executable = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\WallpaperEngine' -Name installPath
-        }
-        elseif ($null -ne $Client) {
-            if ($targets.Count -ne 1 -or $targets[0].Id -ne $Client.Id -or
-                $targets[0].StartTime.ToUniversalTime().Ticks -ne $Client.StartTicks) { return 'restart-target-not-unique' }
-            $executable = $targets[0].Path
-        }
-        else { return 'restart-target-not-unique' }
+        if ($targets.Count -ne 1 -or $targets[0].Id -ne $Client.Id -or
+            $targets[0].StartTime.ToUniversalTime().Ticks -ne $Client.StartTicks) { return 'restart-target-not-unique' }
+        $executable = $targets[0].Path
         if ([IO.Path]::GetFileName($executable) -ine 'wallpaper64.exe' -or -not (Test-Path -LiteralPath $executable -PathType Leaf)) { return 'restart-path-unavailable' }
         $shell = Get-WallpaperDesktopShell
-        if ($targets.Count -eq 1) {
-            Stop-Process -InputObject $targets[0] -Force -ErrorAction Stop
-            if (-not $targets[0].WaitForExit(3000)) { return 'restart-exit-timeout' }
-        }
+        if ($targets[0].HasExited) { return 'restart-target-gone' }
+        Stop-Process -InputObject $targets[0] -Force -ErrorAction Stop
+        if (-not $targets[0].WaitForExit(3000)) { return 'restart-exit-timeout' }
         Set-ItemProperty -LiteralPath 'HKCU:\Software\WallpaperEngine' -Name faultyShutdown -Value 0 -ErrorAction Stop
         $shell.ShellExecute($executable, '-silent', (Split-Path -Parent $executable), 'open', 0)
         $script:knownWallpaperClient = $null
@@ -155,12 +151,8 @@ $wallpaperResumeCount = 0
 $wallpaperRestartTopology = ''
 $wallpaperRestarted = $false
 $wallpaperLastRestartUtc = [DateTime]::MinValue
-$wallpaperMismatchSince = [DateTime]::MinValue
-$wallpaperHungSince = [DateTime]::MinValue
-$wallpaperHungOwner = ''
 $driverProbeUtc = [datetime]::MinValue
 $driverRecoveryPending = $false
-$wallpaperMissingSince = [DateTime]::MinValue
 $wallpaperLayoutStatus = 'waiting-for-render-windows'
 $wallpaperRestartReason = ''
 $wallpaperRestartResult = ''
@@ -233,7 +225,7 @@ try {
             $clients = @($related.Where({ $_.ProcessName -in 'wallpaper32','wallpaper64' }))
             $bubbles = $related.Count -gt $clients.Count
             $client = Get-RunningWallpaperClient -Clients $clients
-            $episode = if ($null -eq $client -or $monitors.Count -eq 0) { '' } else { '{0}|{1}' -f $client.Id,$topology }
+            $episode = if ($null -eq $client -or $monitors.Count -eq 0) { '' } else { '{0}|{1}|{2}' -f $client.Id,$client.StartTicks,$topology }
             $now = [DateTime]::UtcNow
             if ($episode -cne $wallpaperEpisode) {
                 $wallpaperEpisode = $episode
@@ -246,7 +238,7 @@ try {
                         'play-dispatched'
                     } else { 'topology-stabilizing' }
                 $resumedAt = [DateTime]::MinValue
-                $wallpaperMismatchSince = [DateTime]::MinValue
+                $driverRecoveryPending = $false
             }
             if ($episode -and $wallpaperStatus -cne 'play-dispatched' -and
                 $wallpaperAttempts -lt 3 -and $now -ge $wallpaperNextAttempt) {
@@ -258,49 +250,29 @@ try {
             if ($topology -cne $wallpaperRestartTopology) {
                 $wallpaperRestartTopology = $topology
                 $wallpaperRestarted = $wallpaperRestarted -and $wallpaperRestartResult -cne 'restart-verified'
-                $wallpaperMismatchSince = [DateTime]::MinValue
             }
             $renderWindows = @(if ($null -ne $client) { $native::CaptureWallpaperWindows($client.Id) })
             $layoutAligned = Test-WallpaperEngineLayoutAligned -Monitors $monitors -Windows $renderWindows
-            $hungOwner = if ($null -eq $client) { '' } else { '{0}|{1}' -f $client.Id,$client.StartTicks }
-            if ($hungOwner -cne $wallpaperHungOwner) {
-                $wallpaperHungOwner = $hungOwner
-                $wallpaperHungSince = [DateTime]::MinValue
-                $driverRecoveryPending = $false
-            }
             $uiHung = $null -ne $client -and $native::WallpaperUiHung($client.Id)
-            if (-not $uiHung) { $wallpaperHungSince = [DateTime]::MinValue }
-            elseif ($wallpaperHungSince -eq [DateTime]::MinValue) { $wallpaperHungSince = $now }
-            # Bubbles uses a temporary wallpaper layout. Count a fresh 60 s after it exits.
-            if ($bubbles -or $layoutAligned -or $null -eq $client -or $monitors.Count -eq 0 -or $wallpaperAttempts -eq 0) { $wallpaperMismatchSince = [DateTime]::MinValue }
-            elseif ($wallpaperMismatchSince -eq [DateTime]::MinValue) { $wallpaperMismatchSince = $now }
             $processCount = $clients.Count
-            if ($processCount -eq 1 -and $null -eq $client) { $processCount = 2 } # Unreadable identity is not a crash.
-            if ($processCount -ne 0) { $wallpaperMissingSince = [DateTime]::MinValue }
-            elseif ($wallpaperMissingSince -eq [DateTime]::MinValue) { $wallpaperMissingSince = $now }
-            $faultyShutdown = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\WallpaperEngine' -Name faultyShutdown -ErrorAction SilentlyContinue
+            if ($processCount -eq 1 -and $null -eq $client) { $processCount = 2 } # Unreadable identity.
             $stable = $processCount -eq 1 -and $layoutAligned -and -not $uiHung -and ($now-$episodeSince).TotalSeconds -ge 15
             if ($stable -and -not $driverRecoveryPending -and $now -ge $driverProbeUtc) {
                 $driverProbeUtc = $now.AddSeconds(15)
                 $driverRecoveryPending = Test-WallpaperDriverRecovery -Client $client -NowUtc $now
             }
-            $decision = Get-WallpaperEngineKeepAliveDecision -ProcessCount $processCount -FaultyShutdown ([int]$faultyShutdown) `
-                -DriverRecovered ($stable -and $driverRecoveryPending) `
-                -HungSeconds $(if ($wallpaperHungSince -eq [DateTime]::MinValue) { 0 } else { ($now-$wallpaperHungSince).TotalSeconds }) `
-                -MismatchSeconds $(if ($wallpaperMismatchSince -eq [DateTime]::MinValue) { 0 } else { ($now-$wallpaperMismatchSince).TotalSeconds }) `
-                -MissingSeconds $(if ($wallpaperMissingSince -eq [DateTime]::MinValue) { 0 } else { ($now-$wallpaperMissingSince).TotalSeconds }) `
+            $wallpaperLayoutStatus = Get-WallpaperEngineRecoveryDecision -ProcessCount $processCount `
+                -LayoutAligned $layoutAligned -UiHung $uiHung -Screensaver $bubbles -DriverRecovered ($stable -and $driverRecoveryPending) `
                 -SecondsSinceRestart ($now-$wallpaperLastRestartUtc).TotalSeconds -EpisodeRestarted $wallpaperRestarted
-            $wallpaperLayoutStatus = if ($bubbles -and -not $layoutAligned -and $decision -eq 'healthy') { 'screensaver' } else { $decision }
-            if ($decision -in @('hung','mismatch','crashed','driver-recovered')) {
+            if ($wallpaperLayoutStatus -eq 'driver-recovered') {
                 $wallpaperRestarted = $true; $wallpaperLastRestartUtc = $now; $wallpaperRestartCount++
-                $wallpaperRestartReason = $decision
-                $wallpaperRestartResult = Restart-WallpaperEngine -Client $client
+                $wallpaperRestartReason = $wallpaperLayoutStatus
+                $wallpaperRestartResult = Restart-WallpaperAfterDriverRecovery -Client $client
             }
             elseif ($wallpaperRestartResult -in @('restart-dispatched','restart-pending')) {
                 $wallpaperRestartResult = if ($processCount -eq 1 -and $layoutAligned -and -not $uiHung) { 'restart-verified' }
                     elseif (($now-$wallpaperLastRestartUtc).TotalSeconds -lt 90) { 'restart-pending' } else { 'restart-unverified' }
-                # Keep-alive: a verified recovery re-arms later faults (still 15 minutes apart);
-                # only an unverified recovery stops further restarts until a new watchdog start.
+                # Only a verified reload re-arms recovery for a later driver reset.
                 if ($wallpaperRestartResult -eq 'restart-verified') { $wallpaperRestarted = $false }
             }
             $signature = '{0}|{1}|{2}|{3}|{4}|{5}' -f $hs2.Status,$vdd.Status,

@@ -276,29 +276,28 @@ function Test-WallpaperDriverRecovery {
     return $false
 }
 
-function Get-WallpaperEngineKeepAliveDecision {
+function Get-WallpaperEngineRecoveryDecision {
     param(
         [int]$ProcessCount,
-        [double]$HungSeconds,
-        [double]$MismatchSeconds,
-        [double]$MissingSeconds,
-        [int]$FaultyShutdown,
+        [bool]$LayoutAligned,
+        [bool]$UiHung,
+        [bool]$Screensaver,
         [double]$SecondsSinceRestart,
         [bool]$EpisodeRestarted,
         [bool]$DriverRecovered = $false
     )
-    if ($ProcessCount -gt 1) { return 'ambiguous' }
-    if ($ProcessCount -eq 0 -and $FaultyShutdown -ne 1) { return 'manual-exit' }
-    # A self-restart or a logon start briefly has no process; only a lasting absence is a crash.
-    if ($ProcessCount -eq 0 -and $MissingSeconds -lt 60) { return 'healthy' }
-    $reason = if ($ProcessCount -eq 0) { 'crashed' }
-        elseif ($HungSeconds -ge 60) { 'hung' }
-        elseif ($MismatchSeconds -ge 60) { 'mismatch' }
-        elseif ($DriverRecovered) { 'driver-recovered' }
-        else { return 'healthy' }
+    # Exiting and stopping playback are both intentional desktop states.
+    if ($ProcessCount -eq 0) { return 'stopped' }
+    if ($ProcessCount -ne 1) { return 'ambiguous' }
+    if ($UiHung) { return 'hung' }
+    if (-not $LayoutAligned) {
+        if ($Screensaver) { return 'screensaver' }
+        return 'mismatch'
+    }
+    if (-not $DriverRecovered) { return 'healthy' }
     if ($EpisodeRestarted) { return 'already-attempted' }
     if ($SecondsSinceRestart -lt 900) { return 'cooldown' }
-    return $reason
+    return 'driver-recovered'
 }
 
 function Get-WallpaperEngineTopologyFingerprint {

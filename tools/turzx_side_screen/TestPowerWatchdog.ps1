@@ -216,26 +216,26 @@ if ((Test-WallpaperEngineLayoutAligned -Monitors $wallpaperCurrentLayout -Window
     throw 'Out-of-tolerance or duplicated wallpaper rectangles must not count as aligned.'
 }
 
-$wallpaperKeepAliveCases = @(
-    @{ Count=1; Hung=60; Mismatch=0; Faulty=0; Since=900; Attempted=$false; Expected='hung' },
-    @{ Count=1; Hung=0; Mismatch=60; Faulty=0; Since=900; Attempted=$false; Expected='mismatch' },
-    @{ Count=0; Hung=0; Mismatch=0; Faulty=1; Since=900; Attempted=$false; Expected='crashed' },
-    @{ Count=0; Hung=60; Mismatch=60; Faulty=0; Since=900; Attempted=$false; Expected='manual-exit' },
-    @{ Count=0; Hung=0; Mismatch=0; Faulty=2; Since=900; Attempted=$false; Expected='manual-exit' },
-    @{ Count=1; Hung=0; Mismatch=60; Faulty=1; Since=900; Attempted=$false; Expected='mismatch' },
-    @{ Count=1; Hung=60; Mismatch=60; Faulty=0; Since=899; Attempted=$false; Expected='cooldown' },
-    @{ Count=1; Hung=0; Mismatch=60; Faulty=0; Since=900; Attempted=$true; Expected='already-attempted' },
-    @{ Count=2; Hung=60; Mismatch=60; Faulty=1; Since=900; Attempted=$false; Expected='ambiguous' },
-    @{ Count=1; Hung=59; Mismatch=59; Faulty=1; Since=0; Attempted=$true; Expected='healthy' },
-    @{ Count=0; Hung=0; Mismatch=0; Faulty=1; Since=900; Attempted=$false; Missing=59; Expected='healthy' }
+$wallpaperRecoveryCases = @(
+    @{ ProcessCount=0; Expected='stopped' },
+    @{ ProcessCount=0; DriverRecovered=$true; Expected='stopped' },
+    @{ ProcessCount=2; DriverRecovered=$true; Expected='ambiguous' },
+    @{ UiHung=$true; DriverRecovered=$true; Expected='hung' },
+    @{ LayoutAligned=$false; DriverRecovered=$true; Expected='mismatch' },
+    @{ LayoutAligned=$false; Screensaver=$true; Expected='screensaver' },
+    @{ Expected='healthy' },
+    @{ DriverRecovered=$true; SecondsSinceRestart=899; Expected='cooldown' },
+    @{ DriverRecovered=$true; EpisodeRestarted=$true; Expected='already-attempted' },
+    @{ DriverRecovered=$true; Expected='driver-recovered' }
 )
-foreach ($case in $wallpaperKeepAliveCases) {
-    $decision = Get-WallpaperEngineKeepAliveDecision -ProcessCount $case.Count `
-        -HungSeconds $case.Hung -MismatchSeconds $case.Mismatch -FaultyShutdown $case.Faulty `
-        -MissingSeconds $(if ($case.ContainsKey('Missing')) { $case.Missing } else { 60 }) `
-        -SecondsSinceRestart $case.Since -EpisodeRestarted $case.Attempted
+foreach ($case in $wallpaperRecoveryCases) {
+    $parameters = @{ ProcessCount=1; LayoutAligned=$true; SecondsSinceRestart=900 }
+    foreach ($key in $case.Keys) {
+        if ($key -ne 'Expected') { $parameters[$key] = $case[$key] }
+    }
+    $decision = Get-WallpaperEngineRecoveryDecision @parameters
     if ($decision -cne $case.Expected) {
-        throw "Wallpaper keepalive decision expected $($case.Expected), got $decision."
+        throw "Wallpaper recovery decision expected $($case.Expected), got $decision."
     }
 }
 
