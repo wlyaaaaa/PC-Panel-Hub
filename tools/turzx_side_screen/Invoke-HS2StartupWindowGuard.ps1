@@ -33,9 +33,21 @@ function Write-GuardState {
     $temporary = "$resolved.$PID.tmp"
     try {
         [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
-        Move-Item -LiteralPath $temporary -Destination $resolved -Force
+        if ([IO.File]::Exists($resolved)) {
+            [IO.File]::Replace($temporary, $resolved, [NullString]::Value)
+        }
+        else { [IO.File]::Move($temporary, $resolved) }
+        return $true
     }
-    finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
+    catch [IO.IOException] {
+        # A reader can temporarily deny replacement. Keep the last complete
+        # snapshot and let the next guard pass publish the current one.
+        if (($_.Exception.HResult -band 0xffff) -notin 32,33,80,183) { throw }
+        return $false
+    }
+    finally {
+        if ([IO.File]::Exists($temporary)) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+    }
 }
 $script:knownWallpaperClient = $null
 function Get-RunningWallpaperClient {
@@ -294,7 +306,7 @@ try {
             $signature = '{0}|{1}|{2}|{3}|{4}|{5}' -f $hs2.Status,$vdd.Status,
                 $totalMoves,@($hs2.FailedActions).Count,@($vdd.FailedActions).Count,$wallpaperStatus
             if ($signature -cne $lastSignature -or ($now-$lastWriteUtc).TotalSeconds -ge 5) {
-                Write-GuardState ([pscustomobject]@{
+                $saved = Write-GuardState ([pscustomobject]@{
                     Schema='turzx.hs2-startup-window-guard.v1'
                     Status='running'; ObservedAtUtc=$now.ToString('o')
                     NextCheckUtc=$now.AddMilliseconds($PollMilliseconds).ToString('o')
@@ -318,11 +330,11 @@ try {
                     WallpaperRestartAttempted=$wallpaperRestarted
                     WallpaperRecoveryEpoch=$ParentStartTimeUtcTicks
                 })
-                $lastSignature=$signature; $lastWriteUtc=$now
+                if ($saved) { $lastSignature=$signature; $lastWriteUtc=$now }
             }
         }
         catch {
-            Write-GuardState ([pscustomobject]@{
+            $null = Write-GuardState ([pscustomobject]@{
                 Schema='turzx.hs2-startup-window-guard.v1';Status='error'
                 ObservedAtUtc=[DateTime]::UtcNow.ToString('o')
                 ProcessId=$PID; ParentProcessId=$ParentProcessId; PolicySha256=$policyHash
@@ -338,7 +350,7 @@ try {
     }
 }
 finally {
-    Write-GuardState ([pscustomobject]@{
+    $null = Write-GuardState ([pscustomobject]@{
         Schema='turzx.hs2-startup-window-guard.v1'; Status='complete'
         ObservedAtUtc=[DateTime]::UtcNow.ToString('o'); ProcessId=$PID
         Reason=if (Test-ParentAlive) { 'startup-window-complete' } else { 'parent-exited' }
