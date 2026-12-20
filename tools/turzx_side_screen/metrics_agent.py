@@ -55,6 +55,7 @@ PHYSICAL_DISK_TOPOLOGY_TTL_SECONDS = 60.0
 PHYSICAL_DISK_TOPOLOGY_FAILURE_TTL_SECONDS = 10.0
 SMALL_REMOVABLE_DISK_BYTES = 32_000_000_000
 NETWORK_LATENCY_TTL_SECONDS = 2.0
+NETWORK_PING_TIMEOUT_MS = 1000
 NETWORK_PING_TARGET = "223.5.5.5"
 NETWORK_INTERFACE_CACHE_TTL_SECONDS = 300.0
 NETWORK_INTERFACE_FAILURE_TTL_SECONDS = 30.0
@@ -3790,6 +3791,7 @@ class NetworkLatencySampler:
         self._wall_time = wall_time or time.time
         self._last_result: dict[str, Any] | None = None
         self._last_expires_at = 0.0
+        self._stale_at = 0.0
         self._history: deque[float] = deque(maxlen=15)
         self._outcome_history: deque[bool] = deque(maxlen=15)
         self._attempt_times: deque[tuple[float, float]] = deque(maxlen=15)
@@ -3805,6 +3807,8 @@ class NetworkLatencySampler:
                 return dict(self._last_result)
 
             if not self._refreshing:
+                # Retry attempts must not keep an old observation fresh indefinitely.
+                self._stale_at = min(self._stale_at, now + NETWORK_PING_TIMEOUT_MS / 1000)
                 self._start_refresh_locked()
 
             if self._last_result is None:
@@ -3816,9 +3820,10 @@ class NetworkLatencySampler:
                     "status": "connecting",
                     **self._observation_metadata(),
                 }
-            stale = dict(self._last_result)
-            stale["status"] = "stale"
-            return stale
+            result = dict(self._last_result)
+            if now >= self._stale_at:
+                result["status"] = "stale"
+            return result
 
     def _start_refresh_locked(self) -> None:
         self._refreshing = True
@@ -3859,6 +3864,8 @@ class NetworkLatencySampler:
                 **self._observation_metadata(),
             }
             self._last_expires_at = completed_at + self._ttl_seconds
+            # A regular refresh can start one sampler tick after the cache expires.
+            self._stale_at = self._last_expires_at + SNAPSHOT_INTERVAL_SECONDS + NETWORK_PING_TIMEOUT_MS / 1000
             self._refreshing = False
 
     def _observation_metadata(self) -> dict[str, Any]:
@@ -3894,7 +3901,7 @@ def _read_ping_ms() -> float | None:
         raise ctypes.WinError(ctypes.get_last_error())
     payload, reply = ctypes.create_string_buffer(32), (wintypes.DWORD * 128)()
     try:
-        count = api.IcmpSendEcho(handle, address, payload, 32, None, reply, ctypes.sizeof(reply), 1000)
+        count = api.IcmpSendEcho(handle, address, payload, 32, None, reply, ctypes.sizeof(reply), NETWORK_PING_TIMEOUT_MS)
         if not count and (status := ctypes.get_last_error()) not in {11002, 11003, 11010}:
             raise ctypes.WinError(status)
         # ICMP_ECHO_REPLY starts with address, status and round trip time (ms).
