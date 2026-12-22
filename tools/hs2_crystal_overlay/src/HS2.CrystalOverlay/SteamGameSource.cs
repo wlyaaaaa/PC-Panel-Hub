@@ -23,7 +23,8 @@ internal sealed partial class SteamGameSourceCoordinator : IDisposable
 
     private readonly IOverlayPublisher publisher;
     private readonly LifetimePublicationGate publicationGate = new();
-    private readonly TimeZoneInfo steamLogTimeZone = TimeZoneInfo.Local;
+    private IReadOnlyList<SteamRunningGame> running = [];
+    private (DateTime WriteUtc, long Length) lastLog;
     private readonly string? steamPath;
     private readonly string? processLogPath;
     private readonly HttpClient artworkClient = new()
@@ -124,10 +125,15 @@ internal sealed partial class SteamGameSourceCoordinator : IDisposable
             }
 
             var catalog = catalogState.Catalog;
-            var text = ReadTail(processLogPath, TailBytes);
-            var running = SteamGameProcessLogParser.Parse(
-                text,
-                steamLogTimeZone);
+            var file = new FileInfo(processLogPath);
+            var log = (file.LastWriteTimeUtc, file.Length);
+            if (log != lastLog)
+            {
+                TimeZoneInfo.ClearCachedData();
+                running = SteamGameProcessLogParser.Parse(
+                    ReadTail(processLogPath, TailBytes), TimeZoneInfo.Local, ProcessStartedUtc, running);
+                lastLog = log;
+            }
             var current = running.FirstOrDefault(game =>
                 game.AppId != WallpaperEngineAppId &&
                 catalog.TryGetValue(game.AppId, out var metadata) &&
@@ -158,7 +164,7 @@ internal sealed partial class SteamGameSourceCoordinator : IDisposable
                     RuntimeLog.Write(
                         $"Steam game start rejected as future: " +
                         $"appId={current.AppId}; " +
-                        $"sourceZone={steamLogTimeZone.Id}; " +
+                        $"sourceOffset={current.StartedAt.Offset}; " +
                         $"startedAtUtc={current.StartedAt.UtcDateTime:O}.");
                     lastTimingDiagnostic = diagnostic;
                 }
@@ -201,7 +207,7 @@ internal sealed partial class SteamGameSourceCoordinator : IDisposable
                     StartArtworkRefreshLocked(current.AppId, sessionKey);
                     RuntimeLog.Write(
                         $"Steam game active: appId={current.AppId}; " +
-                        $"sourceZone={steamLogTimeZone.Id}; " +
+                        $"sourceOffset={current.StartedAt.Offset}; " +
                         $"startedAtUtc={current.StartedAt.UtcDateTime:O}; " +
                         $"display={SteamGameDisplay.FormatStartMeta(current.StartedAt)}.");
                     return;
@@ -655,6 +661,20 @@ internal sealed partial class SteamGameSourceCoordinator : IDisposable
                !name.Contains(
                    "SteamVR",
                    StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static DateTimeOffset? ProcessStartedUtc(int pid)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return process.StartTime.ToUniversalTime();
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
+                                   or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
     }
 
     private static string ReadTail(string path, int maximumBytes)

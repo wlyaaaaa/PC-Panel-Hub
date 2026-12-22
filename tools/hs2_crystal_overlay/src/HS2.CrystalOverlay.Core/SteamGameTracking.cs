@@ -5,7 +5,8 @@ namespace HS2.CrystalOverlay.Core;
 
 public sealed record SteamRunningGame(
     uint AppId,
-    DateTimeOffset StartedAt);
+    DateTimeOffset StartedAt,
+    int ProcessId = 0);
 
 public sealed record SteamGameMetadata(
     uint AppId,
@@ -21,22 +22,25 @@ public static partial class SteamGameProcessLogParser
 
     public static IReadOnlyList<SteamRunningGame> Parse(
         string text,
-        TimeZoneInfo sourceTimeZone)
+        TimeZoneInfo sourceTimeZone,
+        Func<int, DateTimeOffset?>? processStart = null,
+        IReadOnlyList<SteamRunningGame>? previousGames = null)
     {
         ArgumentNullException.ThrowIfNull(sourceTimeZone);
-        var running = new Dictionary<uint, DateTimeOffset>();
+        var running = new Dictionary<uint, (int Pid, DateTime Wall, DateTimeOffset? At)>();
         DateTimeOffset? previousTimestamp = null;
         using var reader = new StringReader(text);
         while (reader.ReadLine() is { } line)
         {
             DateTimeOffset? lineTimestamp = null;
+            DateTime wall = default;
             var timestamp = Timestamp().Match(line);
             if (timestamp.Success &&
                 TryTimestamp(
                     timestamp.Groups["time"].Value,
                     sourceTimeZone,
                     previousTimestamp,
-                    out var parsedTimestamp))
+                    out wall, out var parsedTimestamp))
             {
                 lineTimestamp = parsedTimestamp;
                 previousTimestamp = parsedTimestamp;
@@ -50,14 +54,15 @@ public static partial class SteamGameProcessLogParser
 
             var added = Added().Match(line);
             if (added.Success &&
-                lineTimestamp is { } startedAt &&
+                wall != default &&
+                int.TryParse(added.Groups["pid"].Value, out var pid) &&
                 uint.TryParse(
                     added.Groups["app"].Value,
                     NumberStyles.None,
                     CultureInfo.InvariantCulture,
                     out var addedAppId))
             {
-                running.TryAdd(addedAppId, startedAt);
+                running.TryAdd(addedAppId, (pid, wall, lineTimestamp));
                 continue;
             }
 
@@ -73,8 +78,38 @@ public static partial class SteamGameProcessLogParser
             }
         }
 
-        return running
-            .Select(pair => new SteamRunningGame(pair.Key, pair.Value))
+        var games = new List<SteamRunningGame>();
+        foreach (var (app, (pid, wallTime, fallback)) in running)
+        {
+            // A zone change cannot move a session already observed, even if its
+            // first process was a launcher which has since exited.
+            var prior = previousGames?.FirstOrDefault(game =>
+                game.AppId == app && game.ProcessId == pid && game.StartedAt.DateTime == wallTime);
+            if (prior is not null)
+            {
+                games.Add(prior);
+                continue;
+            }
+
+            var start = fallback;
+            if (processStart?.Invoke(pid) is { } created)
+            {
+                // Steam writes a zone-less clock, sometimes in the previous zone.
+                // Match the process birth to a real offset, preserving Steam's
+                // seconds and distinguishing both occurrences of a repeated hour.
+                var offset = TimeSpan.FromMinutes(
+                    Math.Round((wallTime - created.UtcDateTime).TotalMinutes / 15) * 15);
+                if (offset.Duration() <= TimeSpan.FromHours(14))
+                {
+                    var candidate = new DateTimeOffset(wallTime, offset);
+                    if ((candidate - created).Duration() <= TimeSpan.FromMinutes(2))
+                        start = candidate;
+                }
+            }
+            if (start is { } at)
+                games.Add(new SteamRunningGame(app, at, pid));
+        }
+        return games
             .OrderByDescending(game => game.StartedAt)
             .ThenBy(game => game.AppId)
             .ToArray();
@@ -84,6 +119,7 @@ public static partial class SteamGameProcessLogParser
         string value,
         TimeZoneInfo sourceTimeZone,
         DateTimeOffset? previousTimestamp,
+        out DateTime wall,
         out DateTimeOffset result)
     {
         result = default;
@@ -92,12 +128,12 @@ public static partial class SteamGameProcessLogParser
                 TimestampFormats,
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.None,
-                out var parsed))
+                out wall))
         {
             return false;
         }
 
-        parsed = DateTime.SpecifyKind(parsed, DateTimeKind.Unspecified);
+        var parsed = DateTime.SpecifyKind(wall, DateTimeKind.Unspecified);
         if (sourceTimeZone.IsInvalidTime(parsed))
         {
             return false;
@@ -143,7 +179,7 @@ public static partial class SteamGameProcessLogParser
     private static partial Regex ClientStarted();
 
     [GeneratedRegex(
-        @"^\[(?<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] AppID (?<app>\d+) adding PID ",
+        @"^\[(?<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] AppID (?<app>\d+) adding PID (?<pid>\d+)",
         RegexOptions.CultureInvariant)]
     private static partial Regex Added();
 
