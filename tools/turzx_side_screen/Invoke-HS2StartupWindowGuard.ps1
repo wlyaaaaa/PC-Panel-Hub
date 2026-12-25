@@ -49,6 +49,25 @@ function Write-GuardState {
         if ([IO.File]::Exists($temporary)) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
     }
 }
+function Get-GuardSnapshotKey {
+    param([array]$Monitors, [array]$Identities, [array]$Windows)
+    $sb = [Text.StringBuilder]::new(1024)
+    foreach ($m in $Monitors) {
+        [void]$sb.Append('M|').Append($m.Handle).Append('|').Append($m.DeviceName).Append('|').Append($m.IsPrimary).Append('|')
+        [void]$sb.Append($m.Left).Append(',').Append($m.Top).Append(',').Append($m.Right).Append(',').Append($m.Bottom).Append('|')
+        [void]$sb.Append($m.WorkLeft).Append(',').Append($m.WorkTop).Append(',').Append($m.WorkRight).Append(',').Append($m.WorkBottom).Append(';')
+    }
+    foreach ($id in $Identities) {
+        [void]$sb.Append('I|').Append($id.DeviceName).Append('|').Append($id.MonitorDeviceId).Append(';')
+    }
+    foreach ($w in $Windows) {
+        [void]$sb.Append('W|').Append($w.Hwnd).Append('|').Append($w.ProcessId).Append('|').Append($w.ProcessName).Append('|').Append($w.ClassName).Append('|').Append($w.MonitorDevice).Append('|')
+        [void]$sb.Append($w.IsVisible).Append(',').Append($w.IsMinimized).Append(',').Append($w.IsMaximized).Append(',').Append($w.IsCloaked).Append(',').Append($w.HasExtendedFrameBounds).Append('|')
+        [void]$sb.Append($w.ExtendedFrameLeft).Append(',').Append($w.ExtendedFrameTop).Append(',').Append($w.ExtendedFrameRight).Append(',').Append($w.ExtendedFrameBottom).Append('|')
+        [void]$sb.Append($w.PlacementLeft).Append(',').Append($w.PlacementTop).Append(',').Append($w.PlacementRight).Append(',').Append($w.PlacementBottom).Append(';')
+    }
+    return $sb.ToString()
+}
 $script:knownWallpaperClient = $null
 function Get-RunningWallpaperClient {
     param([array]$Clients)
@@ -138,6 +157,10 @@ $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $settledWindows = $null
 $retryUtc = [DateTime]::MaxValue
 $resumedAt = [DateTime]::MinValue
+$nextProcessPollUtc = [DateTime]::MinValue
+$clients = @()
+$bubbles = $false
+$client = $null
 $wallpaperEpisode = ''
 $episodeSince = [DateTime]::UtcNow
 $wallpaperAttempts = 0
@@ -180,7 +203,7 @@ try {
             $monitors = @($native::CaptureMonitors())
             $windows = @($native::CaptureWindows([int[]]@()))
             foreach ($window in $windows) { $window.Title = '' } # Neither policy uses titles.
-            $snapshot = ConvertTo-Json -Compress -InputObject ($monitors + @($native::CaptureMonitorIdentities()) + $windows)
+            $snapshot = Get-GuardSnapshotKey -Monitors $monitors -Identities @($native::CaptureMonitorIdentities()) -Windows $windows
             if ($snapshot -cne $settledWindows -or [DateTime]::UtcNow -ge $retryUtc) {
                 $settledWindows = $null
                 $checked = [DateTime]::UtcNow
@@ -220,13 +243,16 @@ try {
             if ($recentActions.Count -gt 20) { $recentActions = @($recentActions | Select-Object -Last 20) }
             $topology = Get-WallpaperEngineTopologyFingerprint -Monitors $monitors
             $topology += '|' + ((@($monitors | ForEach-Object { '{0},{1},{2},{3}' -f $_.Left,$_.Top,$_.Right,$_.Bottom } | Sort-Object)) -join ';')
-            $related = @(Get-Process -Name wallpaper32,wallpaper64,Bubbles,Bubbles.scr -ErrorAction SilentlyContinue |
-                Where-Object { $_.SessionId -eq $session })
-            $clients = @($related.Where({ $_.ProcessName -in 'wallpaper32','wallpaper64' }))
-            $bubbles = $related.Count -gt $clients.Count
-            $client = Get-RunningWallpaperClient -Clients $clients
-            $episode = if ($null -eq $client -or $monitors.Count -eq 0) { '' } else { '{0}|{1}|{2}' -f $client.Id,$client.StartTicks,$topology }
             $now = [DateTime]::UtcNow
+            if ($now -ge $nextProcessPollUtc) {
+                $nextProcessPollUtc = $now.AddSeconds(1)
+                $related = @(Get-Process -Name wallpaper32,wallpaper64,Bubbles,Bubbles.scr -ErrorAction SilentlyContinue |
+                    Where-Object { $_.SessionId -eq $session })
+                $clients = @($related.Where({ $_.ProcessName -in 'wallpaper32','wallpaper64' }))
+                $bubbles = $related.Count -gt $clients.Count
+                $client = Get-RunningWallpaperClient -Clients $clients
+            }
+            $episode = if ($null -eq $client -or $monitors.Count -eq 0) { '' } else { '{0}|{1}|{2}' -f $client.Id,$client.StartTicks,$topology }
             if ($episode -cne $wallpaperEpisode) {
                 $wallpaperEpisode = $episode
                 $episodeSince = $now
