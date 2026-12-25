@@ -75,13 +75,29 @@ function Test-HS2OverlayProcessCandidate {
 function Get-HS2OverlayProcess {
     param(
         [string]$ProcessName = "HS2.CrystalOverlay",
-        [int]$SessionId = (Get-Process -Id $PID).SessionId
+        [int]$SessionId = ([Diagnostics.Process]::GetCurrentProcess().SessionId)
     )
 
-    return Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
-        Where-Object { $_.SessionId -eq $SessionId } |
-        Where-Object { Test-HS2OverlayProcessCandidate -Process $_ } |
-        Select-Object -First 1
+    # Avoid Select-Object -First 1 here: in Windows PowerShell 5.1 it stops the
+    # upstream pipeline via StopUpstreamCommandsException and emits EventID 4100
+    # ("System error.") into PowerShell/Operational on every watchdog poll.
+    $selected = $null
+    foreach ($candidate in [Diagnostics.Process]::GetProcessesByName($ProcessName)) {
+        $keep = $false
+        try {
+            if ($null -eq $selected -and
+                $candidate.SessionId -eq $SessionId -and
+                (Test-HS2OverlayProcessCandidate -Process $candidate)) {
+                $selected = $candidate
+                $keep = $true
+            }
+        }
+        catch { }
+        finally {
+            if (-not $keep) { $candidate.Dispose() }
+        }
+    }
+    return $selected
 }
 
 function Stop-HS2OverlayForRebind {
