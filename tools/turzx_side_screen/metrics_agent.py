@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import datetime as dt
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
+from importlib.util import find_spec
 import ipaddress
 import json
 import math
@@ -21,6 +22,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -3033,6 +3035,8 @@ def _refresh_physical_disk_topology_cache() -> None:
 
     try:
         raw = _read_physical_disk_topology_windows()
+        if os.name == "nt" and not raw:
+            raise OSError("No physical disk sample")
         topology = _filter_physical_disk_topology(raw)
         succeeded = True
     except Exception:
@@ -3066,9 +3070,63 @@ def _reset_physical_disk_cache_for_tests() -> None:
         sampler.reset()
 
 
+def _physical_disk_rows_wmi() -> list[dict[str, Any]]:
+    from win32com.client import GetObject
+
+    storage = GetObject(r"winmgmts:root\Microsoft\Windows\Storage")
+    # Read the provider's own enum names (wbemFlagUseAmendedQualifiers).
+    disk_class = storage.Get("MSFT_PhysicalDisk", 0x20000)
+
+    def names(field):
+        qualifiers = disk_class.Properties_.Item(field).Qualifiers_
+        return dict(zip(qualifiers.Item("ValueMap").Value, qualifiers.Item("Values").Value))
+
+    buses, media = names("BusType"), names("MediaType")
+    physical = {
+        str(p.DeviceId): (buses[str(p.BusType)], media[str(p.MediaType)])
+        for p in storage.ExecQuery("SELECT DeviceId,BusType,MediaType FROM MSFT_PhysicalDisk")
+    }
+    query = GetObject(r"winmgmts:root\cimv2").ExecQuery
+    # Join the same two associations by WMI object path, never by disk order or letter.
+    partitions = {r.Dependent: r.Antecedent for r in query("SELECT * FROM Win32_DiskDriveToDiskPartition")}
+    volumes = {
+        v.Path_.Path: dict(drive=v.DeviceID + "\\", label=v.VolumeName or "", drive_type=v.DriveType,
+                           capacity_bytes=int(v.Size), free_bytes=int(v.FreeSpace))
+        for v in query("SELECT * FROM Win32_LogicalDisk WHERE DriveType=2 OR DriveType=3")
+    }
+    by_disk = {}
+    for link in query("SELECT * FROM Win32_LogicalDiskToPartition"):
+        by_disk.setdefault(partitions[link.Antecedent], []).append(volumes.pop(link.Dependent))
+    if volumes or not by_disk:
+        raise OSError("Incomplete volume associations")
+    rows = []
+    for disk in query("SELECT * FROM Win32_DiskDrive"):
+        index = str(disk.Index)
+        bus, kind = physical[index]
+        rows.append(dict(device_id=index, model=disk.Model or "", bus_type=bus, media_type=kind,
+                         interface_type=disk.InterfaceType or "", capacity_bytes=int(disk.Size or 0),
+                         pnp_device_id=disk.PNPDeviceID or "", volumes=by_disk.pop(disk.Path_.Path, [])))
+    if not rows or by_disk:
+        raise OSError("Incomplete disk associations")
+    return rows
+
+
 def _read_physical_disk_topology_windows() -> list[dict[str, Any]]:
     if os.name != "nt":
         return []
+    # A blocked provider must not strand the refresh worker. Share the original
+    # deadline with PowerShell if pywin32 is absent or the WMI joins are incomplete.
+    deadline = time.monotonic() + 10.0
+    if find_spec("win32com") is not None:
+        result = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-c",
+             "import json, metrics_agent as m; print(json.dumps(m._physical_disk_rows_wmi()))"],
+            cwd=os.path.dirname(__file__), capture_output=True, timeout=10.0,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+
     powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
     if powershell is None:
         raise OSError("PowerShell is unavailable")
@@ -3121,7 +3179,7 @@ ConvertTo-Json -InputObject @($result) -Depth 6 -Compress
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=10.0,
+        timeout=max(0.01, deadline - time.monotonic()),
         creationflags=creationflags,
         check=False,
     )
