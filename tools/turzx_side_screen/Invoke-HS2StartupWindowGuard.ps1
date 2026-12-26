@@ -62,7 +62,7 @@ function Get-GuardSnapshotKey {
     }
     foreach ($w in $Windows) {
         [void]$sb.Append('W|').Append($w.Hwnd).Append('|').Append($w.ProcessId).Append('|').Append($w.ProcessName).Append('|').Append($w.ClassName).Append('|').Append($w.MonitorDevice).Append('|')
-        [void]$sb.Append($w.IsVisible).Append(',').Append($w.IsMinimized).Append(',').Append($w.IsMaximized).Append(',').Append($w.IsCloaked).Append(',').Append($w.HasExtendedFrameBounds).Append('|')
+        [void]$sb.Append($w.IsVisible).Append(',').Append($w.IsTransparentNoActivate).Append(',').Append($w.IsMinimized).Append(',').Append($w.IsMaximized).Append(',').Append($w.IsCloaked).Append(',').Append($w.HasExtendedFrameBounds).Append('|')
         [void]$sb.Append($w.ExtendedFrameLeft).Append(',').Append($w.ExtendedFrameTop).Append(',').Append($w.ExtendedFrameRight).Append(',').Append($w.ExtendedFrameBottom).Append('|')
         [void]$sb.Append($w.PlacementLeft).Append(',').Append($w.PlacementTop).Append(',').Append($w.PlacementRight).Append(',').Append($w.PlacementBottom).Append(';')
     }

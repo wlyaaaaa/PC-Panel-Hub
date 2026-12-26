@@ -174,6 +174,7 @@ namespace TURZX.SideScreen
         public string ClassName { get; set; }
         public string MonitorDevice { get; set; }
         public bool IsVisible { get; set; }
+        public bool IsTransparentNoActivate { get; set; }
         public bool IsMinimized { get; set; }
         public bool IsMaximized { get; set; }
         public bool IsCloaked { get; set; }
@@ -540,7 +541,9 @@ namespace TURZX.SideScreen
                     return true;
                 }
 
-                if ((GetWindowLong(window, -20) & 0x80) == 0)
+                int extendedStyle = GetWindowLong(window, -20);
+                const int transparentNoActivate = 0x20 | 0x08000000; // WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+                if ((extendedStyle & 0x80) == 0)
                 {
                     Rect normal = placement.NormalPosition;
                     MonitorInfoEx normalMonitor = new MonitorInfoEx();
@@ -570,6 +573,7 @@ namespace TURZX.SideScreen
                     ClassName = className.ToString(),
                     MonitorDevice = monitorInfo.DeviceName,
                     IsVisible = visible,
+                    IsTransparentNoActivate = (extendedStyle & transparentNoActivate) == transparentNoActivate,
                     IsMinimized = minimized,
                     IsMaximized = placement.ShowCommand == 3,
                     IsCloaked = isCloaked,
@@ -691,6 +695,10 @@ function Test-HS2ExclusiveWindowGuardExclusion {
     }
 
     $processName = [string]$Window.ProcessName
+    # ClickShow sets both flags on ClickIndicator and HoverDot, not its main or settings windows.
+    if ($processName -eq 'ClickShow' -and $Window.IsTransparentNoActivate) {
+        return $true
+    }
     if ($processName -eq 'explorer' -and $className -in @('Button','SIBTranslucentLayer')) {
         return $true
     }
