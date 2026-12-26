@@ -17,7 +17,8 @@ $installer = Join-Path $Root 'tools\hs2_crystal_overlay\Install-HS2Overlay.ps1'
     }
     function Test-Path { param($LiteralPath, $PathType) $true }
     function Add-AppxPackage {
-        param($Register, [switch]$ForceApplicationShutdown)
+        param($Register, [switch]$ForceTargetApplicationShutdown)
+        if (-not $ForceTargetApplicationShutdown -or $args.Count) { throw 'Only the overlay may be stopped.' }
         if ($Register -ne ($global:HS2InstallationTestState.location + '\AppxManifest.xml')) { throw 'Wrong registration path.' }
         $global:HS2InstallationTestState.registrationCount++
     }

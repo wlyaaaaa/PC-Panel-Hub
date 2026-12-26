@@ -29,7 +29,7 @@ if (-not $Apply) {
 
 # Preserve the package family, local state, notification permission and AUMID.
 # Existing startup/watchdog activation follows this registration automatically.
-Add-AppxPackage -Register $manifestPath -ForceApplicationShutdown
+Add-AppxPackage -Register $manifestPath -ForceTargetApplicationShutdown
 $registered = @(Get-AppxPackage -Name ([string]$manifest.Package.Identity.Name))
 if ($registered.Count -ne 1 -or
     -not [string]::Equals($registered[0].InstallLocation.TrimEnd('\'), $package,
