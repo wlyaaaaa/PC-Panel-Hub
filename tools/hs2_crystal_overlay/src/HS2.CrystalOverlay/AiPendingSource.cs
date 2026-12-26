@@ -184,10 +184,25 @@ internal sealed class AiPendingSource
             var key = Text(question, "id");
             var answer = Get(submitted, key);
             var revision = Field(html ??= File.ReadAllText(page), key, "answer-revision");
-            if (revision.Length == 0 || Set(answer, "id") && Text(answer, "revision") == revision) continue;
+            if (revision.Length == 0 || AnswerApplies(meta, question, answer, revision)) continue;
             yield return new($"live:{report}:{key}:{revision}", Text(data, "title"), Text(question, "ask", "title"),
                 Time(question, "added_at") ?? Time(meta, "updated_at") ?? default);
         }
+    }
+
+    // Match the live page: edits only reopen a submitted answer when the owner
+    // must choose again or one of their selected values is no longer available.
+    private static bool AnswerApplies(JsonElement meta, JsonElement question, JsonElement answer, string revision)
+    {
+        if (!Set(answer, "id")) return false;
+        var source = Text(answer, "revision");
+        if (source == revision || Set(answer, "reviewed")) return true;
+        var previous = Get(Get(Get(meta, "question_versions"), Text(question, "id")), source);
+        var reselect = Text(question, "reselect");
+        if (reselect.Length > 0 && reselect != Text(previous, "reselect")) return false;
+        var values = ArrayOf(question, "options").Select(o => Text(o, "value"))
+            .Concat(ArrayOf(question, "pills").Select(p => p.ToString()));
+        return ArrayOf(answer, "values").All(v => values.Contains(v.ToString()));
     }
 
     private static string Field(string html, string key, string field)
