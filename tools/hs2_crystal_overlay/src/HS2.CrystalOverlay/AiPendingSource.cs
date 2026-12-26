@@ -77,12 +77,18 @@ internal sealed class AiPendingSource
             bool same = turn.Length > 0 && turn == askedTurn;
             if (!same && Time(row, "last_activity_at") > at || tool && Text(row, "status") == "done") continue;
             var id = Text(wait, "question_id");
-            string[] questions = tool ? Text(wait, "full_text").ReplaceLineEndings("\n").Split("\n\n") : [Text(wait, "question")];
+            // Keep blank slots for reply indexing. Only legacy waits use blank
+            // lines as separators, since one question can span several paragraphs.
+            string[] questions = !tool ? [Text(wait, "question")] :
+                Get(wait, "question_blocks") is { ValueKind: JsonValueKind.Array } blocks
+                    ? blocks.EnumerateArray().Select(block => block.ToString()).ToArray()
+                    : Text(wait, "full_text").ReplaceLineEndings("\n").Split("\n\n");
             var answered = Get(Get(partial.RootElement, session), id);
             if (int.TryParse(Text(wait, "question_count"), out var count) && count != questions.Length)
                 questions = [Text(wait, "full_text")];
             for (int i = 0; i < questions.Length; i++)
-                if (Time(answered, i.ToString()) is not { } reply || reply < at)
+                if (!string.IsNullOrWhiteSpace(questions[i]) &&
+                    (Time(answered, i.ToString()) is not { } reply || reply < at))
                     yield return new($"chat:{session}:{askedTurn}:{id}:{i}", Text(wait, "chat_title", "title"), questions[i].Trim(),
                         at.Value, Until: observed.AddMinutes(20));
         }
