@@ -301,8 +301,12 @@ public static partial class PhoneNotificationClassifier
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex CallTitleText();
 
+    // Ordinary bridge notifications have no matching call-ended event.
+    // Only a standalone call status or an incoming-call prompt can keep a card active.
     [GeneratedRegex(
-        @"正在通话|通话中|incoming\s+call|on\s+a\s+call",
+        @"^\s*(?:(?:(?:语音|视频)?通话中|正在通话中?|on\s+a\s+call)" +
+        @"(?:[\s·:：-]*(?:\d{1,2}:)?\d{1,2}:\d{2})?" +
+        @"|incoming\s+call(?:(?:\s+from\s+|\s*[:：-]\s*)[^\r\n]+)?)[….\s]*$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ActiveCallBodyText();
 
