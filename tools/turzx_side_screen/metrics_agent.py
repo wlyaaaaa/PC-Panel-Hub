@@ -3580,7 +3580,12 @@ class NetworkRateSampler:
             "download_bytes_per_second": rx_rate,
             "upload_bytes_per_second": tx_rate,
             "ping_ms": latency.get("ping_ms"),
-            "jitter_ms": latency.get("jitter_ms"),
+            # The panel has no separate stale label for jitter after a lost reply.
+            "jitter_ms": (
+                latency.get("jitter_ms")
+                if latency.get("ping_ms") is not None and latency.get("jitter_sample_count", 0) >= 2
+                else None
+            ),
             "packet_loss_percent": latency.get("packet_loss_percent"),
             "latency_status": latency.get("status"),
             "addresses": _local_addresses(),
