@@ -122,7 +122,7 @@ do {
     foreach ($path in @($heartbeatPaths | Where-Object { Test-Path -LiteralPath $_ } | Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending)) {
         try {
             $candidate = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -ErrorAction Stop
-            $utc = [datetime]::Parse([string]$candidate.utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+            $utc = ([datetimeoffset]$candidate.utc).UtcDateTime
             if ($utc.ToUniversalTime() -gt $repairRequestedUtc -and
                 ([datetime]::UtcNow - $utc.ToUniversalTime()).TotalSeconds -le 5) {
                 $heartbeat = $candidate

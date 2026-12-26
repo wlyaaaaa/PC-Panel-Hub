@@ -247,6 +247,15 @@ It verifies the unique healthy panel, requests a restart from the running
 watchdog when available, and waits for one writer and a fresh 1 Hz Hybrid
 heartbeat on that port. Passing `-Port` requires that exact port.
 
+If a stopped collector still owns its TCP listener, check whether the original
+loopback endpoint accepts an exclusive bind. Never force reuse. If it stays
+occupied, verify a free, unreserved local port and update `metrics.listenPort`
+and `metrics.url` together in the machine's `config.json`. Keep the loopback
+host, update dependent readers and use the repair entry above so the writer
+loads the same endpoint. Check for an advancing `/health` sequence, fresh
+readings and `snapshot_status: fresh` on the new writer. Keep the working
+configuration across restarts and verify the port again on a replacement PC.
+
 During a disconnect, the watchdog keeps its existing display and metrics
 checks running without repeatedly restarting the panel stack. On return it
 rechecks the current COM assignment, discards the previous session's fault
