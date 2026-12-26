@@ -39,7 +39,6 @@ public partial class App : Application
     protected override async void OnLaunched(
         LaunchActivatedEventArgs args)
     {
-        var foreground = NativeMethods.GetForegroundWindow();
         var target = await WaitForTargetDisplayAsync();
         if (target is null)
         {
@@ -55,7 +54,7 @@ public partial class App : Application
         var placement = OverlayLayoutPlanner.Plan(target);
         window = new MainWindow();
         window.Closed += (_, _) => DisposeRuntime();
-        window.Activate();
+        // This hidden dispatcher host never needs focus. Only the layered cards are shown.
         window.Configure(placement);
         controller = new OverlayController(
             window,
@@ -91,11 +90,6 @@ public partial class App : Application
         audioDevices = new AudioDeviceSourceCoordinator(controller);
         deviceNetwork = new NetworkSourceCoordinator(controller);
         phoneNotifications = new PhoneNotificationSourceCoordinator(controller);
-
-        if (foreground != 0)
-        {
-            _ = NativeMethods.SetForegroundWindow(foreground);
-        }
     }
 
     private async void RefreshQuestions()

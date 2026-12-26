@@ -207,13 +207,6 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool ShowWindow(nint hwnd, int command);
 
-    [DllImport("user32.dll")]
-    internal static extern nint GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool SetForegroundWindow(nint hwnd);
-
     [DllImport("dwmapi.dll")]
     internal static extern int DwmSetWindowAttribute(
         nint hwnd,
