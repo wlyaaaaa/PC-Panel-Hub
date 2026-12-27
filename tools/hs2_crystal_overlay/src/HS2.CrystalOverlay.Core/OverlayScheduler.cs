@@ -48,7 +48,7 @@ public sealed class OverlayScheduler
         if (request.ValidUntil <= now) return false;
 
         var policy = OverlayPolicies.For(request.Kind, request.Source);
-        if (!IsDismissible(request.Kind))
+        if (!IsDismissible(request.Kind, policy))
         {
             dismissalSuppressions.RemoveAll(previous =>
                 string.Equals(
@@ -224,7 +224,7 @@ public sealed class OverlayScheduler
         foreach (var question in questions) visibleTimers.Remove(question.Request.EventId);
         questions.Clear();
         var dismissible = items.Values
-            .Where(item => IsDismissible(item.Request.Kind))
+            .Where(item => IsDismissible(item.Request.Kind, item.Policy))
             .ToArray();
         foreach (var item in dismissible)
         {
@@ -451,7 +451,7 @@ public sealed class OverlayScheduler
         OverlayPresentationPolicy policy,
         DateTimeOffset now)
     {
-        if (IsStackedNotification(policy))
+        if (IsQueuedNotification(policy))
         {
             return recentPhoneNotifications.Any(previous =>
             {
@@ -491,7 +491,7 @@ public sealed class OverlayScheduler
         OverlayPresentationPolicy policy,
         DateTimeOffset now)
     {
-        if (IsStackedNotification(policy))
+        if (IsQueuedNotification(policy))
         {
             recentPhoneNotifications.RemoveAll(previous =>
                 string.Equals(
@@ -584,14 +584,11 @@ public sealed class OverlayScheduler
             request.Title,
             request.Body);
 
-    private static bool IsDismissible(OverlayKind kind) =>
-        kind is
+    private static bool IsDismissible(OverlayKind kind, OverlayPresentationPolicy policy) =>
+        IsQueuedNotification(policy) || kind is
             OverlayKind.MediaTrackChange or
             OverlayKind.GameSummary or
             OverlayKind.DeviceOrNetwork or
-            OverlayKind.PhoneConnection or
-            OverlayKind.PhoneNotification or
-            OverlayKind.PhoneDynamic or
             OverlayKind.PhoneVerificationCode;
 
     private static bool UsesVisibleTimer(OverlayPresentationPolicy policy) =>
