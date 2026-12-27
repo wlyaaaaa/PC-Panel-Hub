@@ -414,7 +414,7 @@ def _snapshot_collectors(nonblocking_gpu: bool) -> dict[str, Callable[[], Any]]:
         "fps": read_fps_snapshot,
         "memory": read_memory_snapshot,
         "disks": enumerate_disks,
-        "physical_disks": read_physical_disks,
+        "physical_disks": lambda: read_physical_disks(include_sensors=False),
         "network": read_network_snapshot,
         "top_processes": read_top_processes,
     }
@@ -475,6 +475,9 @@ def _assemble_snapshot(
             lhm_sensors = dict(lhm_sensors, status="stale")
     _merge_gpu_vram_into_memory(snapshot)
     _merge_lhm_sensors(snapshot, lhm_sensors)
+    # Apply the same sensor generation and expiry as CPU/GPU at publication.
+    _merge_disk_sensors(snapshot["physical_disks"], lhm_sensors)
+    snapshot["physical_disks"].sort(key=_physical_disk_display_sort_key)
     snapshot["health"]["refresh_interval_seconds"] = refresh_interval
     network = snapshot.get("network")
     if isinstance(network, dict) and dpc_percent is not None:
@@ -598,9 +601,8 @@ class _PanelHistory(threading.local):
             key = name + "温度"
             watch(key, series(key, data, "temperature_celsius", "temperature_history_celsius"), limit, key, "°C")
         for disk in snapshot["physical_disks"]:
-            disk_id = disk.get("device_id")
-            drives = tuple(d.rstrip("\\").upper() for d in disk.get("volume_drives", ()))
-            key = (disk_id, disk.get("model"), disk.get("capacity_gb"), drives)
+            key = _physical_disk_key(disk)
+            disk_id, _, _, drives = key
             label = "系统盘" if "C:" in drives else "/".join(drives) or f"磁盘 {disk_id}"
             value = series(key, disk, "activity_percent", "activity_history_percent")
             watch(key, value, 95, label + "活动率", disk=disk_id)
@@ -1705,6 +1707,7 @@ class WindowsPdhPercentSampler:
         self._query = ctypes.c_void_p()
         self._counter = ctypes.c_void_p()
         self._initialized = False
+        self._baseline_at = None
 
     def sample(self) -> float | None:
         try:
@@ -1734,9 +1737,14 @@ class WindowsPdhPercentSampler:
                 if not self._initialize_windows_counter():
                     return None
                 # PDH rate counters require a baseline collection.
+                self._baseline_at = time.monotonic()
                 return None
 
             if self._pdh.PdhCollectQueryData(self._query) != 0:
+                self._baseline_at = None
+                return None
+            previous, self._baseline_at = self._baseline_at, time.monotonic()
+            if previous is None or self._baseline_at - previous > SNAPSHOT_MAX_AGE_SECONDS:
                 return None
             value_type = wintypes.DWORD()
             formatted = _PdhFmtCounterValue()
@@ -1910,6 +1918,14 @@ def read_gpu_snapshot() -> dict[str, Any]:
     return snapshot
 
 
+def _gpu_with_age(value, age, *, refresh_late=False):
+    if age > GPU_LAST_GOOD_MAX_AGE_SECONDS:
+        value = dict(empty_snapshot()["gpu"], status="stale")
+    elif (refresh_late or age > SNAPSHOT_MAX_AGE_SECONDS) and not _has_stale_reading(value):
+        value = dict(value, source=str(value.get("source") or "gpu") + "+stale", status="stale")
+    return dict(value, sample_age_seconds=round(max(age, 0.0), 3))
+
+
 class GpuSnapshotPublisher:
     """At most one slow GPU read; other metrics and HTTP requests never queue behind it."""
     def __init__(self, sample: Callable[[], dict[str, Any]], now: Callable[[], float] = time.monotonic):
@@ -1918,34 +1934,34 @@ class GpuSnapshotPublisher:
         self._running = False
         self._value: dict[str, Any] | None = None
         self._completed_at = 0.0
+        self._sampled_at = None
 
     def read(self) -> dict[str, Any]:
         with self._lock:
-            age = self._now() - self._completed_at
-            if not self._running and (self._value is None or age >= GPU_CACHE_TTL_SECONDS):
+            now = self._now()
+            since_refresh = now - self._completed_at
+            if not self._running and (self._value is None or since_refresh >= GPU_CACHE_TTL_SECONDS):
                 self._running = True
                 threading.Thread(target=self._refresh, name="turzx-gpu-sampler", daemon=True).start()
-            if self._value is None or age > GPU_LAST_GOOD_MAX_AGE_SECONDS:
-                value = dict(empty_snapshot()["gpu"])
-                value["status"] = "warming" if self._value is None else "stale"
-                value["sample_age_seconds"] = None if self._value is None else round(age, 3)
-                return value
-            value = dict(self._value)
-            value["sample_age_seconds"] = round(max(age, 0.0), 3)
+            if self._sampled_at is None:
+                status = "warming" if self._value is None else "stale"
+                return dict(empty_snapshot()["gpu"], status=status, sample_age_seconds=None)
             # The previous sample is still valid while the next scheduled read
             # gets one collector tick to complete. Explicit probe errors stay stale.
-            if age > GPU_CACHE_TTL_SECONDS + SNAPSHOT_INTERVAL_SECONDS:
-                value["source"] = str(value.get("source") or "gpu").removesuffix("+stale") + "+stale"
-                value["status"] = "stale"
-            return value
+            late = since_refresh > GPU_CACHE_TTL_SECONDS + SNAPSHOT_INTERVAL_SECONDS
+            return _gpu_with_age(self._value, now - self._sampled_at, refresh_late=late)
 
     def _refresh(self) -> None:
+        started = self._now()
         try:
             value = self._sample()
         except Exception:
             value = _fallback_gpu_snapshot()
         with self._lock:
             self._value = dict(value)
+            # A failed probe may return the last good reading. Only advance the retry clock.
+            if not _has_stale_reading(value):
+                self._sampled_at = started
             self._completed_at = self._now()
             self._running = False
 
@@ -1965,6 +1981,7 @@ class CpuUsageSampler:
     def __init__(self, read_times: Callable[[], tuple[int, int, int] | None] | None = None):
         self._read_times = read_times or _read_windows_cpu_times
         self._last = self._safe_read_times()
+        self._last_at = time.monotonic()
 
     @property
     def has_baseline(self) -> bool:
@@ -1972,19 +1989,16 @@ class CpuUsageSampler:
 
     def sample(self) -> float | None:
         current = self._safe_read_times()
-        if current is None:
-            return None
-
-        previous = self._last
-        self._last = current
-        if previous is None:
+        previous, self._last = self._last, current
+        previous_at, self._last_at = self._last_at, time.monotonic()
+        if current is None or previous is None or self._last_at - previous_at > SNAPSHOT_MAX_AGE_SECONDS:
             return None
 
         idle_delta = current[0] - previous[0]
         kernel_delta = current[1] - previous[1]
         user_delta = current[2] - previous[2]
         total_delta = kernel_delta + user_delta
-        if total_delta <= 0 or idle_delta < 0:
+        if total_delta <= 0 or min(idle_delta, kernel_delta, user_delta) < 0:
             return None
 
         busy_delta = max(total_delta - idle_delta, 0)
@@ -2051,7 +2065,8 @@ def _read_cpu_snapshot_psutil() -> dict[str, Any] | None:
         return None
 
     try:
-        usage_percent = _round_float_or_none(psutil.cpu_percent(interval=None))
+        # This fallback can go unused for hours. Measure a new interval.
+        usage_percent = _round_float_or_none(psutil.cpu_percent(interval=CPU_INITIAL_SAMPLE_WAIT_SECONDS))
     except Exception:
         usage_percent = None
 
@@ -3322,6 +3337,11 @@ def _device_id_sort_key(value: Any) -> tuple[int, str]:
     return (parsed if parsed is not None else 2**31 - 1, text)
 
 
+def _physical_disk_key(disk):
+    drives = tuple(d.rstrip("\\").upper() for d in disk.get("volume_drives") or ())
+    return (disk.get("device_id"), disk.get("model"), disk.get("capacity_gb"), drives)
+
+
 class PhysicalDiskRateSampler:
     def __init__(
         self,
@@ -3330,7 +3350,7 @@ class PhysicalDiskRateSampler:
     ):
         self._read_counters = read_counters or _read_disk_io_counters_psutil
         self._now = now or time.monotonic
-        self._last: dict[str, tuple[float, int, int, int]] = {}
+        self._last: dict[tuple, tuple[float, int, int, int]] = {}
 
     def reset(self) -> None:
         self._last = {}
@@ -3346,7 +3366,7 @@ class PhysicalDiskRateSampler:
         timestamp = self._now()
         counter_map = counters if isinstance(counters, dict) else {}
         results: dict[str, dict[str, Any]] = {}
-        next_last: dict[str, tuple[float, int, int, int]] = {}
+        next_last: dict[tuple, tuple[float, int, int, int]] = {}
 
         for disk in topology:
             device_id = _empty_to_none(disk.get("device_id"))
@@ -3377,8 +3397,9 @@ class PhysicalDiskRateSampler:
                 continue
 
             current = (timestamp, read_bytes, write_bytes, busy_time)
-            next_last[device_id] = current
-            previous = self._last.get(device_id)
+            key = _physical_disk_key(disk)
+            next_last[key] = current
+            previous = self._last.get(key)
             read_rate = None
             write_rate = None
             activity = None
@@ -3388,7 +3409,7 @@ class PhysicalDiskRateSampler:
                 read_delta = read_bytes - previous[1]
                 write_delta = write_bytes - previous[2]
                 busy_delta = busy_time - previous[3]
-                if elapsed > 0 and min(read_delta, write_delta, busy_delta) >= 0:
+                if 0 < elapsed <= SNAPSHOT_MAX_AGE_SECONDS and min(read_delta, write_delta, busy_delta) >= 0:
                     read_rate = round(read_delta / elapsed, 1)
                     write_rate = round(write_delta / elapsed, 1)
                     activity = round(
@@ -3417,7 +3438,8 @@ def _read_disk_io_counters_psutil() -> dict[str, Any] | None:
     if psutil is None:
         return None
     try:
-        return psutil.disk_io_counters(perdisk=True)
+        # Keep counter resets visible to the rate sampler, including after a disk swap.
+        return psutil.disk_io_counters(perdisk=True, nowrap=False)
     except Exception:
         return None
 
@@ -3445,41 +3467,40 @@ def _physical_disk_busy_time_ms(counter: Any) -> int | None:
 _PHYSICAL_DISK_RATE_SAMPLER = PhysicalDiskRateSampler()
 
 
-def read_physical_disks() -> list[dict[str, Any]]:
+def _merge_disk_sensors(disks, lhm):
+    sensors = lhm.get("disk_sensors")
+    if not isinstance(sensors, list) or not sensors:
+        return
+    matches = _match_lhm_disk_sensors(disks, sensors)
+    stale = lhm.get("status") == "stale"
+    old = stale and time.monotonic() - lhm.get("sampled_at_monotonic", 0) >= LHM_STALE_ALERT_SECONDS
+    for disk in disks:
+        sensor = matches.get(disk["device_id"])
+        if not sensor:
+            continue
+        disk["source"] = _append_source(disk["source"], "lhm_stale" if stale else "lhm")
+        disk["temperature_celsius"] = sensor.get("temperature_celsius")
+        if sensor.get("activity_percent") is not None:
+            disk["activity_percent"] = sensor["activity_percent"]
+            disk["status"] = "active" if float(sensor["activity_percent"]) > 0.1 else "idle"
+        disk["stale_fields"] = [k for k in ("activity_percent", "temperature_celsius")
+                                if old and sensor.get(k) is not None]
+
+
+def read_physical_disks(*, include_sensors=True) -> list[dict[str, Any]]:
     topology = read_physical_disk_topology()
     if not topology:
+        _PHYSICAL_DISK_RATE_SAMPLER.reset()
         return []
     rates = _PHYSICAL_DISK_RATE_SAMPLER.sample(topology)
-    lhm = read_lhm_sensor_snapshot()
-    sensor_matches = _match_lhm_disk_sensors(
-        topology,
-        lhm.get("disk_sensors") if isinstance(lhm.get("disk_sensors"), list) else [],
-    )
-    lhm_source = (
-        "lhm_stale" if lhm.get("status") == "stale" else "lhm"
-    )
-    lhm_old = lhm_source == "lhm_stale" and (
-        time.monotonic() - lhm.get("sampled_at_monotonic", 0) >= LHM_STALE_ALERT_SECONDS
-    )
-
     result: list[dict[str, Any]] = []
     for disk in topology:
         device_id = str(disk.get("device_id"))
         rate = rates.get(device_id, {})
-        sensor = sensor_matches.get(device_id, {})
-        activity = (
-            sensor.get("activity_percent")
-            if sensor.get("activity_percent") is not None
-            else rate.get("activity_percent")
-        )
         status = _empty_to_none(rate.get("status")) or "unavailable"
-        if sensor.get("activity_percent") is not None:
-            status = "active" if float(sensor["activity_percent"]) > 0.1 else "idle"
         source = "win32_cim"
         if rate.get("source") == "psutil":
             source = _append_source(source, "psutil")
-        if sensor:
-            source = _append_source(source, lhm_source)
         result.append(
             {
                 "device_id": device_id,
@@ -3492,15 +3513,17 @@ def read_physical_disks() -> list[dict[str, Any]]:
                 "free_gb": disk.get("free_gb"),
                 "read_bytes_per_second": rate.get("read_bytes_per_second"),
                 "write_bytes_per_second": rate.get("write_bytes_per_second"),
-                "activity_percent": activity,
-                "temperature_celsius": sensor.get("temperature_celsius"),
-                "stale_fields": [k for k in ("activity_percent", "temperature_celsius")
-                                 if lhm_old and sensor.get(k) is not None],
+                "activity_percent": rate.get("activity_percent"),
+                "temperature_celsius": None,
+                "stale_fields": [],
                 "source": source,
                 "status": status,
             }
         )
-    return sorted(result, key=_physical_disk_display_sort_key)
+    if include_sensors:
+        _merge_disk_sensors(result, read_lhm_sensor_snapshot())
+        result.sort(key=_physical_disk_display_sort_key)
+    return result
 
 
 def _physical_disk_display_sort_key(disk: dict[str, Any]) -> tuple[int, tuple[int, str]]:
@@ -3610,13 +3633,15 @@ class NetworkRateSampler:
                     tx_delta = tx_total - previous_tx
                     if (
                         interface_name == previous_interface
-                        and elapsed > 0
+                        and 0 < elapsed <= SNAPSHOT_MAX_AGE_SECONDS
                         and rx_delta >= 0
                         and tx_delta >= 0
                     ):
                         rx_rate = round(rx_delta / elapsed, 1)
                         tx_rate = round(tx_delta / elapsed, 1)
                 self._last = (timestamp, rx_total, tx_total, interface_name)
+            else:
+                self._last = None
         else:
             interface_name = None
             # A missing/ambiguous public interface is an evidence gap, not a
@@ -3667,7 +3692,7 @@ def _read_network_counters_psutil() -> Any | None:
     if psutil is None:
         return None
     try:
-        counters = psutil.net_io_counters(pernic=True)
+        counters = psutil.net_io_counters(pernic=True, nowrap=False)
     except Exception:
         return None
     if not isinstance(counters, dict):
@@ -4487,6 +4512,8 @@ class SnapshotSampler:
             if error:
                 errors.append({"component": key, "error": error})
             elif sample is not None:
+                if key == "gpu" and value.get("sample_age_seconds") is not None:
+                    value = _gpu_with_age(value, value["sample_age_seconds"] + (now - completed_at))
                 values[key] = value
         dpc = values.get("dpc", {})
         snapshot = _assemble_snapshot(

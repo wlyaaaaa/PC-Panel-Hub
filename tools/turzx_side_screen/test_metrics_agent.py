@@ -1357,8 +1357,8 @@ class MetricsAgentTests(unittest.TestCase):
             def __init__(self):
                 self.calls = []
 
-            def net_io_counters(self, pernic=False):
-                self.calls.append(pernic)
+            def net_io_counters(self, pernic=False, nowrap=True):
+                self.calls.append((pernic, nowrap))
                 if not pernic:
                     raise AssertionError("aggregate counters must never be used")
                 return {
@@ -1377,7 +1377,7 @@ class MetricsAgentTests(unittest.TestCase):
         ):
             reading = metrics_agent._read_network_counters_psutil()
 
-        self.assertEqual([True], fake.calls)
+        self.assertEqual([(True, False)], fake.calls)
         self.assertEqual(10_000, reading["bytes_recv"])
         self.assertEqual(2_000, reading["bytes_sent"])
         self.assertEqual("Synthetic Ethernet", reading["interface_name"])
@@ -1385,7 +1385,7 @@ class MetricsAgentTests(unittest.TestCase):
 
     def test_public_network_counter_reader_fails_closed_when_interface_is_missing(self):
         fake = SimpleNamespace(
-            net_io_counters=lambda pernic=False: {
+            net_io_counters=lambda pernic=False, nowrap=True: {
                 "Synthetic Tunnel": SimpleNamespace(bytes_recv=9_000, bytes_sent=8_000)
             }
         )
