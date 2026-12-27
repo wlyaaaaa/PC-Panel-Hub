@@ -22,7 +22,7 @@ public partial class App : Application
     private readonly AiPendingSource pending = new();
     private DispatcherTimer? pendingTimer;
     private bool readingQuestions;
-    private bool requestedQuestions;
+    private DateTimeOffset questionsRequestedUntil;
     private bool readFailed;
     private bool runtimeDisposed;
 
@@ -67,18 +67,18 @@ public partial class App : Application
             window.DispatcherQueue,
             () =>
             {
-                requestedQuestions = false;
+                questionsRequestedUntil = default;
                 controller.ClearDismissible();
             },
             glance.Toggle,
             () =>
             {
-                requestedQuestions = true;
+                questionsRequestedUntil = DateTimeOffset.UtcNow + OverlayScheduler.ReviewDuration;
                 RefreshQuestions();
             },
             () =>
             {
-                requestedQuestions = false;
+                questionsRequestedUntil = default;
                 controller.ReviewNotifications();
             });
         pendingTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
@@ -106,12 +106,13 @@ public partial class App : Application
         {
             if (!readFailed) RuntimeLog.Write($"Pending questions unavailable: {exception.GetType().Name}");
             readFailed = true;
-            questions = [];
+            // A failed read confirms no answers. Keep the current timers and retry on the next tick.
+            return;
         }
+        finally { readingQuestions = false; }
 
-        readingQuestions = false;
-        if (!runtimeDisposed) controller?.UpdateQuestions(questions, requestedQuestions);
-        requestedQuestions = false;
+        if (!runtimeDisposed) controller?.UpdateQuestions(questions, questionsRequestedUntil > DateTimeOffset.UtcNow);
+        questionsRequestedUntil = default;
     }
 
     private void DisposeRuntime()

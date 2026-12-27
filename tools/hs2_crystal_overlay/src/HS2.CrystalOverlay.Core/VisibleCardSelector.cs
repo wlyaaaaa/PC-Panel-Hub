@@ -29,7 +29,9 @@ public static class VisibleCardSelector
             .ToArray();
         var notifications = indexed
             .Where(candidate => IsStackedNotification(candidate.Item))
-            .OrderByDescending(candidate => candidate.Item.PublishedAt)
+            .OrderByDescending(candidate => reviewingNotifications &&
+                candidate.Item.Request.Kind == OverlayKind.PhoneNotification)
+            .ThenByDescending(candidate => candidate.Item.PublishedAt)
             .ThenByDescending(candidate => candidate.Item.PublishSequence)
             .Take(effectiveNotificationCapacity)
             .ToArray();

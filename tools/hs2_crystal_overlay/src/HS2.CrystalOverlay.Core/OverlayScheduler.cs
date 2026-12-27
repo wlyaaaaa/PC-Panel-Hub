@@ -21,7 +21,7 @@ public sealed class OverlayScheduler
         new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PhoneDeduplicationState> recentPhoneNotifications = [];
     private readonly List<DismissalSuppressionState> dismissalSuppressions = [];
-    private static readonly TimeSpan ReviewDuration = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan ReviewDuration = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan QuestionPageDuration = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan HistoryDuration = TimeSpan.FromMinutes(5);
     private readonly List<OverlayItem> history = [];
@@ -123,10 +123,10 @@ public sealed class OverlayScheduler
             var entry = items[request.EventId] with { PublishedAt = posted };
             history.RemoveAll(item => item.Request.EventId == request.EventId);
             history.Add(entry);
-            if (review.ContainsKey(request.EventId)) review[request.EventId] = WithTime(entry);
+            if (review.Count > 0) RefreshReview();
         }
 
-        if (IsStackedNotification(policy))
+        if (IsQueuedNotification(policy))
         {
             RetainLatestNotifications();
         }
@@ -139,6 +139,12 @@ public sealed class OverlayScheduler
     public void ReviewNotifications(DateTimeOffset now)
     {
         RemoveExpired(now);
+        RefreshReview();
+        reviewUntil = now + ReviewDuration;
+    }
+
+    private void RefreshReview()
+    {
         review.Clear();
         foreach (var item in history.OrderByDescending(item => item.PublishedAt)
                      .ThenByDescending(item => item.PublishSequence)
@@ -146,7 +152,6 @@ public sealed class OverlayScheduler
         {
             review.Add(item.Request.EventId, WithTime(item));
         }
-        reviewUntil = now + ReviewDuration;
     }
 
     private static OverlayItem WithTime(OverlayItem item) => item with
@@ -313,7 +318,7 @@ public sealed class OverlayScheduler
     private void RetainLatestNotifications()
     {
         foreach (var eventId in items.Values
-                     .Where(item => IsStackedNotification(item.Policy))
+                     .Where(item => IsQueuedNotification(item.Policy))
                      .OrderByDescending(item => item.PublishedAt)
                      .ThenByDescending(item => item.PublishSequence)
                      .Skip(
@@ -410,7 +415,7 @@ public sealed class OverlayScheduler
 
         foreach (var eventId in items
                      .Where(pair =>
-                         IsStackedNotification(pair.Value.Policy) &&
+                         IsQueuedNotification(pair.Value.Policy) &&
                          now - pair.Value.PublishedAt >=
                          MaximumQueuedNotificationAge)
                      .Select(pair => pair.Key)
@@ -613,6 +618,10 @@ public sealed class OverlayScheduler
     private static bool IsStackedNotification(
         OverlayPresentationPolicy policy) =>
         policy.VisualTier == OverlayVisualTier.StackedNotification;
+
+    // Bridge status shares the stack but lives until reconnect, outside the timed queue.
+    private static bool IsQueuedNotification(OverlayPresentationPolicy policy) =>
+        IsStackedNotification(policy) && UsesVisibleTimer(policy);
 
     private static bool IsPhoneRelaySource(OverlaySource source) =>
         source == OverlaySource.PhoneBridge;
