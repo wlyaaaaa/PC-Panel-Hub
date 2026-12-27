@@ -705,6 +705,20 @@ if ($targetOnlyPlan.Status -cne "target-only" -or
     throw "HS2 exclusive-window guard must minimize ordinary apps when HS2 is the only display."
 }
 
+$soloHistory = @{}
+Register-HS2WindowGuardCorrection $soloHistory $targetOnlyPlan.Actions[0] $bounceNow
+foreach ($desktop in @($primaryMonitor, $mttMonitor)) {
+    $saved = $guardWindows[1].PSObject.Copy()
+    foreach ($minimized in @($true, $false)) {
+        $saved.IsMinimized = $minimized
+        $resumed = Get-HS2ExclusiveWindowGuardPlan -MonitorIdentities $monitorIdentities `
+            -Monitors @($desktop, $hs2Monitor) -Windows @($saved) -CorrectionHistory $soloHistory -NowUtc $bounceNow.AddSeconds(5)
+        if ($resumed.Actions.Count -ne 1 -or $resumed.Actions[0].Action -ne 'Move' -or $resumed.SafeMonitorDevice -ne $desktop.DeviceName) {
+            throw 'HS2-only minimization must not suppress placement repair on a reconnected desktop.'
+        }
+    }
+}
+
 $windowGuardMonitorIdentities = @(
     [pscustomobject]@{
         DeviceName = $primaryMonitor.DeviceName
@@ -797,6 +811,26 @@ if ($straddlingPlan.Actions.Count -ne 1 -or
     $straddlingPlan.Actions[0].Top -ne 100 -or
     $straddlingPlan.Actions[0].Bottom -ne 600) {
     throw 'VDD return guard must move a physical-main window whose DWM frame visibly crosses into VDD.'
+}
+foreach ($case in @(
+    @{ Plan='Get-HS2ExclusiveWindowGuardPlan'; Window=$overlapExplorer; Monitors=@($overlapMain,$overlapHs2); Ids=$overlapIds }
+    @{ Plan='Get-VddWindowReturnPlan'; Window=$straddlingMainWindow; Monitors=@($primaryMonitor,$mttMonitor); Ids=$monitorIdentities }
+)) {
+    $moving = $case.Window.PSObject.Copy()
+    $moving | Add-Member -NotePropertyName IsMovingOrSizing -NotePropertyValue $true
+    $other = $case.Window.PSObject.Copy()
+    $other.Hwnd += 1
+    $during = & $case.Plan -Monitors $case.Monitors -MonitorIdentities $case.Ids -Windows @($moving,$other)
+    $moving.IsMovingOrSizing = $false
+    $after = & $case.Plan -Monitors $case.Monitors -MonitorIdentities $case.Ids -Windows @($moving)
+    if ($during.Actions.Count -ne 1 -or $during.Actions[0].Hwnd -ne $other.Hwnd -or $after.Actions.Count -ne 1) {
+        throw 'Only the window in the move/size loop should wait, and only until release.'
+    }
+}
+$collision = @{ Monitors=@($primaryMonitor,$mttMonitor,$hs2Monitor); Windows=@($guardWindows[1],$vddOrdinaryWindow)
+    MonitorIdentities=$monitorIdentities + @($monitorIdentities[0]) }
+if ((Get-HS2ExclusiveWindowGuardPlan @collision).Actions.Count -or (Get-VddWindowReturnPlan @collision).Actions.Count) {
+    throw 'A duplicate active identity must not send HS2 and VDD corrections in opposite directions.'
 }
 $oversizedStraddlingMainWindow = New-GuardWindow `
     -Hwnd 11 `

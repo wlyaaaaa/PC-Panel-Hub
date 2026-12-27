@@ -61,6 +61,7 @@ function Get-GuardSnapshotKey {
         [void]$sb.Append('I|').Append($id.DeviceName).Append('|').Append($id.MonitorDeviceId).Append(';')
     }
     foreach ($w in $Windows) {
+        if ($w.IsMovingOrSizing) { [void]$sb.Append('moving|') }
         [void]$sb.Append('W|').Append($w.Hwnd).Append('|').Append($w.ProcessId).Append('|').Append($w.ProcessName).Append('|').Append($w.ClassName).Append('|').Append($w.MonitorDevice).Append('|')
         [void]$sb.Append($w.IsVisible).Append(',').Append($w.IsTransparentNoActivate).Append(',').Append($w.IsMinimized).Append(',').Append($w.IsMaximized).Append(',').Append($w.IsCloaked).Append(',').Append($w.HasExtendedFrameBounds).Append('|')
         [void]$sb.Append($w.ExtendedFrameLeft).Append(',').Append($w.ExtendedFrameTop).Append(',').Append($w.ExtendedFrameRight).Append(',').Append($w.ExtendedFrameBottom).Append('|')

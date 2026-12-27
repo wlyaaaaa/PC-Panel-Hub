@@ -174,6 +174,7 @@ namespace TURZX.SideScreen
         public string ClassName { get; set; }
         public string MonitorDevice { get; set; }
         public bool IsVisible { get; set; }
+        public bool IsMovingOrSizing { get; set; }
         public bool IsTransparentNoActivate { get; set; }
         public bool IsMinimized { get; set; }
         public bool IsMaximized { get; set; }
@@ -196,7 +197,8 @@ namespace TURZX.SideScreen
         private const uint MonitorDefaultToNearest = 2;
         private const int DwmWindowAttributeExtendedFrameBounds = 9;
         private const int DwmWindowAttributeCloaked = 14;
-        private const int ShowMinimized = 6;
+        private const int ShowMinimizedNoActivate = 7;
+        private const int GuiInMoveSize = 2;
         private const int WindowPlacementAsync = 4;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -214,6 +216,17 @@ namespace TURZX.SideScreen
             public int Right;
             public int Bottom;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GuiThreadInfo
+        {
+            public int Size, Flags;
+            public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+            public Rect CaretRect;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct MonitorInfoEx
@@ -485,6 +498,11 @@ namespace TURZX.SideScreen
         public static WindowGuardWindowSnapshot[] CaptureWindows(
             int[] includedHiddenProcessIds)
         {
+            // Only the exact HWND in the foreground thread's system move/size loop.
+            GuiThreadInfo gui = new GuiThreadInfo();
+            gui.Size = Marshal.SizeOf(typeof(GuiThreadInfo));
+            IntPtr moving = GetGUIThreadInfo(0, ref gui) && (gui.Flags & GuiInMoveSize) != 0
+                ? gui.MoveSize : IntPtr.Zero;
             List<WindowGuardWindowSnapshot> windows =
                 new List<WindowGuardWindowSnapshot>();
             HashSet<int> includedHidden = new HashSet<int>(
@@ -573,6 +591,7 @@ namespace TURZX.SideScreen
                     ClassName = className.ToString(),
                     MonitorDevice = monitorInfo.DeviceName,
                     IsVisible = visible,
+                    IsMovingOrSizing = window == moving,
                     IsTransparentNoActivate = (extendedStyle & transparentNoActivate) == transparentNoActivate,
                     IsMinimized = minimized,
                     IsMaximized = placement.ShowCommand == 3,
@@ -659,11 +678,13 @@ namespace TURZX.SideScreen
             return MoveWindowPlacement(windowHandle, left, top, right, bottom);
         }
 
-        public static bool MinimizeWindow(long windowHandle)
+        public static bool MinimizeWindow(long windowHandle, int expectedProcessId)
         {
-            return ShowWindowAsync(
-                new IntPtr(windowHandle),
-                ShowMinimized);
+            IntPtr window = new IntPtr(windowHandle);
+            uint processId;
+            if (GetWindowThreadProcessId(window, out processId) == 0 ||
+                processId != unchecked((uint)expectedProcessId)) return false;
+            return ShowWindowAsync(window, ShowMinimizedNoActivate);
         }
     }
 }
@@ -681,7 +702,8 @@ function Test-HS2ExclusiveWindowGuardExclusion {
         [Collections.Generic.HashSet[int]]$OverlayProcessIds
     )
 
-    if ($OverlayProcessIds.Contains([int]$Window.ProcessId)) {
+    if ($OverlayProcessIds.Contains([int]$Window.ProcessId) -or
+        ($Window.PSObject.Properties['IsMovingOrSizing'] -and $Window.IsMovingOrSizing)) {
         return $true
     }
 
@@ -744,9 +766,11 @@ function Get-HS2ExclusiveWindowGuardPlan {
     $targets = @()
     $physical = @()
     $virtual = @()
+    $missingIdentity = $false
     foreach ($monitor in $Monitors) {
         $ids = @($MonitorIdentities | Where-Object { $_.DeviceName -ceq $monitor.DeviceName })
-        if ($ids.Count -ne 1) { continue }
+        if ($ids.Count -gt 1) { $targets = @(); break }
+        if ($ids.Count -eq 0) { $missingIdentity = $true; continue }
         if (Test-WindowGuardMonitorHardwareId $ids[0] 'TUR0000') {
             $targets += $monitor
         }
@@ -759,7 +783,7 @@ function Get-HS2ExclusiveWindowGuardPlan {
     }
     # Prefer the same physical destination as the independent VDD return pass.
     $destinations = $physical
-    if ($physical.Count -eq 0) { $destinations = $virtual }
+    if ($physical.Count -eq 0 -and -not $missingIdentity) { $destinations = $virtual }
     if ($targets.Count -ne 1 -or
         ($targets[0].Right - $targets[0].Left) -ne 2288 -or
         ($targets[0].Bottom - $targets[0].Top) -ne 1048 -or
@@ -777,6 +801,8 @@ function Get-HS2ExclusiveWindowGuardPlan {
     $targetMonitor = $targets[0]
     $targetDevice = [string]$targetMonitor.DeviceName
     $safeMonitor = if ($destinations.Count -eq 1) { $destinations[0] }
+    # A minimize while HS2 is alone is not a failed return to a reconnected desktop.
+    $destination = if ($physical.Count) { 'physical' } elseif ($safeMonitor) { 'virtual' } else { 'target-only' }
 
     # Windows can silently remap an already-running top-level overlay window
     # to the primary monitor when the display topology changes.  Process
@@ -847,13 +873,14 @@ function Get-HS2ExclusiveWindowGuardPlan {
 
         $previous = $CorrectionHistory[[string]$window.Hwnd]
         if ($null -ne $previous -and $previous.ProcessId -eq [int]$window.ProcessId -and
-            $previous.ProcessName -ceq [string]$window.ProcessName) {
+            $previous.ProcessName -ceq [string]$window.ProcessName -and $previous.Destination -ceq $destination) {
             if ($NowUtc -lt $previous.BackoffUntilUtc) { continue }
             $recentMoves = @($previous.RecentMovesUtc | Where-Object { ($NowUtc - $_).TotalSeconds -lt 60 })
             if ($NowUtc -lt $previous.MinimizedUntilUtc -or $recentMoves.Count -ge 3) {
                 if ([bool]$window.IsMinimized) { continue }
                 [void]$actions.Add([pscustomobject]@{
                     Action = if ($NowUtc -lt $previous.MinimizedUntilUtc) { 'Backoff' } else { 'Minimize' }
+                    Destination = $destination
                     Hwnd = [int64]$window.Hwnd; ProcessId = [int]$window.ProcessId
                     ProcessName = [string]$window.ProcessName
                     Left = [int]$window.PlacementLeft; Top = [int]$window.PlacementTop
@@ -867,6 +894,7 @@ function Get-HS2ExclusiveWindowGuardPlan {
             if (-not [bool]$window.IsMinimized) {
                 [void]$actions.Add([pscustomobject]@{
                     Action = "Minimize"
+                    Destination = $destination
                     Hwnd = [int64]$window.Hwnd
                     ProcessId = [int]$window.ProcessId
                     ProcessName = [string]$window.ProcessName
@@ -882,6 +910,7 @@ function Get-HS2ExclusiveWindowGuardPlan {
                 -Window $window -VisibleBounds $visibleBounds -MainMonitor $safeMonitor
             [void]$actions.Add([pscustomobject]@{
                 Action = "Move"
+                Destination = $destination
                 Hwnd = [int64]$window.Hwnd
                 ProcessId = [int]$window.ProcessId
                 ProcessName = [string]$window.ProcessName
@@ -921,6 +950,7 @@ function Get-HS2ExclusiveWindowGuardPlan {
         $top = [int]$safeMonitor.WorkTop + $offsetY
         [void]$actions.Add([pscustomobject]@{
             Action = "Move"
+            Destination = $destination
             Hwnd = [int64]$window.Hwnd
             ProcessId = [int]$window.ProcessId
             ProcessName = [string]$window.ProcessName
@@ -1111,6 +1141,12 @@ function Get-VddWindowReturnPlan {
         $result.Status = 'vdd-unavailable'
     }
     if ($result.Status -ne 'active') { return $result }
+    foreach ($monitor in $Monitors) {
+        if (@($MonitorIdentities.Where({ $_.DeviceName -eq $monitor.DeviceName })).Count -ne 1) {
+            $result.Status = 'vdd-unavailable'
+            return $result
+        }
+    }
 
     # Windows normally places apps on VDD itself when the panel disconnects.
     # Use the same pass to catch stranded frames even if only one screen remains.
@@ -1208,8 +1244,9 @@ function Register-HS2WindowGuardCorrection {
     $key = [string]$Action.Hwnd
     $entry = $History[$key]
     if ($null -eq $entry -or $entry.ProcessId -ne [int]$Action.ProcessId -or
-        $entry.ProcessName -cne [string]$Action.ProcessName) {
+        $entry.ProcessName -cne [string]$Action.ProcessName -or $entry.Destination -cne $Action.Destination) {
         $entry = [pscustomobject]@{
+            Destination = $Action.Destination
             ProcessId = [int]$Action.ProcessId; ProcessName = [string]$Action.ProcessName
             RecentMovesUtc = @(); MinimizedUntilUtc = [DateTime]::MinValue
             BackoffUntilUtc = [DateTime]::MinValue
@@ -1296,7 +1333,7 @@ function Invoke-HS2ExclusiveWindowGuard {
                     [int]$action.Bottom)
             }
             else {
-                $nativeMethods::MinimizeWindow([int64]$action.Hwnd)
+                $nativeMethods::MinimizeWindow([int64]$action.Hwnd, [int]$action.ProcessId)
             }
             if ($succeeded) {
                 [void]$applied.Add($action)
