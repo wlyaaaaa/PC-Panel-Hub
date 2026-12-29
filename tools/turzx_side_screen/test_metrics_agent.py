@@ -2251,6 +2251,27 @@ class MetricsAgentTests(unittest.TestCase):
 
         self.assertEqual(("ok", 80), (result["_status"], result["current_fps"]))
 
+    def test_timeaudit_connect_allows_a_brief_database_stall(self):
+        class FastConnection:
+            async def fetchrow(self, query):
+                return {"timestamp": metrics_agent.dt.datetime.now(metrics_agent.dt.timezone.utc), "current_fps": 90}
+
+            async def close(self):
+                pass
+
+        async def slow_connect(*args, **kwargs):
+            self.assertGreaterEqual(kwargs["timeout"], 3.0)
+            await metrics_agent.asyncio.sleep(1.25)
+            return FastConnection()
+
+        with (
+            patch.object(metrics_agent, "TIMEAUDIT_DSN", "postgresql://local/test"),
+            patch.object(metrics_agent, "_optional_import", return_value=SimpleNamespace(connect=slow_connect)),
+        ):
+            result = metrics_agent.asyncio.run(metrics_agent._read_timeaudit_latest_snapshot_async())
+
+        self.assertEqual(("ok", 90), (result["_status"], result["current_fps"]))
+
     @unittest.skipUnless(sys.platform == "win32", "foreground frame mapping is Windows-only")
     def test_timeaudit_history_only_for_frames_the_panel_can_use(self):
         now = metrics_agent.dt.datetime.now(metrics_agent.dt.timezone.utc)

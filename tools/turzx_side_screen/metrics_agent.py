@@ -66,9 +66,10 @@ NETWORK_INTERFACE_FAILURE_TTL_SECONDS = 30.0
 # shorter than one display tick so a 1 Hz renderer never deliberately carries
 # the same database snapshot for a second extra tick.
 TIMEAUDIT_CACHE_TTL_SECONDS = 0.75
-TIMEAUDIT_CONNECT_TIMEOUT_SECONDS = 1.0
-# The read runs off the render path. Allow short database stalls without making
-# an expired sample usable again or extending the connection and close budgets.
+TIMEAUDIT_CONNECT_TIMEOUT_SECONDS = 3.0
+# The read runs off the render path. Allow short database stalls on both
+# reconnect and query without making an expired sample usable again or
+# extending the close budget.
 TIMEAUDIT_QUERY_TIMEOUT_SECONDS = 3.0
 TIMEAUDIT_CLOSE_TIMEOUT_SECONDS = 1.0
 FPS_SAMPLE_FRESH_SECONDS = 10.0
