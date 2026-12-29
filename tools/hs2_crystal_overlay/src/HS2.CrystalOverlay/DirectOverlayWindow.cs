@@ -61,8 +61,7 @@ internal sealed class DirectOverlayWindow : IDisposable
             4 => new Point(-2, 0),
             _ => Point.Empty,
         };
-        var x = placement.X + drift.X;
-        var y = placement.Y + drift.Y;
+        var target = placement with { X = placement.X + drift.X, Y = placement.Y + drift.Y };
 
         using var bitmap = new Bitmap(
             placement.Width,
@@ -76,56 +75,7 @@ internal sealed class DirectOverlayWindow : IDisposable
             DrawFace(graphics, clock.Request.Title, battery?.Request);
         }
 
-        var screenDc = NativeMethods.GetDC(0);
-        var memoryDc = NativeMethods.CreateCompatibleDC(screenDc);
-        var hBitmap = bitmap.GetHbitmap(Color.FromArgb(0));
-        var previous = NativeMethods.SelectObject(memoryDc, hBitmap);
-        try
-        {
-            var destination = new NativeMethods.Point(x, y);
-            var size = new NativeMethods.Size(
-                placement.Width,
-                placement.Height);
-            var source = new NativeMethods.Point(0, 0);
-            var blend = new NativeMethods.BlendFunction
-            {
-                BlendOp = NativeMethods.AcSrcOver,
-                BlendFlags = 0,
-                SourceConstantAlpha = 255,
-                AlphaFormat = NativeMethods.AcSrcAlpha,
-            };
-            if (!NativeMethods.UpdateLayeredWindow(
-                    hwnd,
-                    screenDc,
-                    ref destination,
-                    ref size,
-                    memoryDc,
-                    ref source,
-                    0,
-                    ref blend,
-                    NativeMethods.UlwAlpha))
-            {
-                throw new InvalidOperationException(
-                    "Could not update the ambient layered window.");
-            }
-        }
-        finally
-        {
-            _ = NativeMethods.SelectObject(memoryDc, previous);
-            _ = NativeMethods.DeleteObject(hBitmap);
-            _ = NativeMethods.DeleteDC(memoryDc);
-            _ = NativeMethods.ReleaseDC(0, screenDc);
-        }
-
-        _ = NativeMethods.SetWindowPos(
-            hwnd,
-            NativeMethods.HwndTopmost,
-            x,
-            y,
-            placement.Width,
-            placement.Height,
-            NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow);
-        _ = NativeMethods.ShowWindow(hwnd, NativeMethods.SwShowNoActivate);
+        LayeredWindowPresenter.Present(hwnd, bitmap, target, "ambient layered window");
     }
 
     private static Pen RoundPen(Color color, float width) => new(color, width)

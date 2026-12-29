@@ -72,7 +72,7 @@ internal sealed class CrystalCardWindow : IDisposable
             Paint(graphics, item.Request, target.Width, target.Height, elapsed);
         }
 
-        Present(bitmap, target);
+        LayeredWindowPresenter.Present(hwnd, bitmap, target, "crystal card window");
     }
 
     internal void MoveTo(PixelRect target)
@@ -589,14 +589,40 @@ internal sealed class CrystalCardWindow : IDisposable
         return path;
     }
 
-    private void Present(Bitmap bitmap, PixelRect target)
+    public void Dispose()
     {
-        var screenDc = NativeMethods.GetDC(0);
-        var memoryDc = NativeMethods.CreateCompatibleDC(screenDc);
-        var hBitmap = bitmap.GetHbitmap(Color.FromArgb(0));
-        var previous = NativeMethods.SelectObject(memoryDc, hBitmap);
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        cachedArtwork?.Dispose();
+        cachedArtwork = null;
+        cachedArtworkPath = null;
+        _ = NativeMethods.DestroyWindow(hwnd);
+    }
+}
+
+internal static class LayeredWindowPresenter
+{
+    internal static void Present(nint hwnd, Bitmap bitmap, PixelRect target, string windowName)
+    {
+        nint RequireHandle(nint handle, string operation) =>
+            handle == 0 || handle == -1
+                ? throw new InvalidOperationException($"{operation} failed for the {windowName}.")
+                : handle;
+
+        nint screenDc = 0, memoryDc = 0, hBitmap = 0, previous = 0;
         try
         {
+            screenDc = RequireHandle(NativeMethods.GetDC(0), nameof(NativeMethods.GetDC));
+            memoryDc = RequireHandle(
+                NativeMethods.CreateCompatibleDC(screenDc), nameof(NativeMethods.CreateCompatibleDC));
+            hBitmap = RequireHandle(bitmap.GetHbitmap(Color.FromArgb(0)), nameof(Bitmap.GetHbitmap));
+            previous = RequireHandle(
+                NativeMethods.SelectObject(memoryDc, hBitmap), nameof(NativeMethods.SelectObject));
+
             var destination = new NativeMethods.Point(target.X, target.Y);
             var size = new NativeMethods.Size(target.Width, target.Height);
             var source = new NativeMethods.Point(0, 0);
@@ -618,16 +644,27 @@ internal sealed class CrystalCardWindow : IDisposable
                     ref blend,
                     NativeMethods.UlwAlpha))
             {
-                throw new InvalidOperationException(
-                    "Could not update the crystal card window.");
+                throw new InvalidOperationException($"Could not update the {windowName}.");
             }
         }
         finally
         {
-            _ = NativeMethods.SelectObject(memoryDc, previous);
-            _ = NativeMethods.DeleteObject(hBitmap);
-            _ = NativeMethods.DeleteDC(memoryDc);
-            _ = NativeMethods.ReleaseDC(0, screenDc);
+            if (previous != 0)
+            {
+                _ = NativeMethods.SelectObject(memoryDc, previous);
+            }
+            if (hBitmap != 0)
+            {
+                _ = NativeMethods.DeleteObject(hBitmap);
+            }
+            if (memoryDc != 0)
+            {
+                _ = NativeMethods.DeleteDC(memoryDc);
+            }
+            if (screenDc != 0)
+            {
+                _ = NativeMethods.ReleaseDC(0, screenDc);
+            }
         }
 
         _ = NativeMethods.SetWindowPos(
@@ -639,19 +676,5 @@ internal sealed class CrystalCardWindow : IDisposable
             target.Height,
             NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow);
         _ = NativeMethods.ShowWindow(hwnd, NativeMethods.SwShowNoActivate);
-    }
-
-    public void Dispose()
-    {
-        if (disposed)
-        {
-            return;
-        }
-
-        disposed = true;
-        cachedArtwork?.Dispose();
-        cachedArtwork = null;
-        cachedArtworkPath = null;
-        _ = NativeMethods.DestroyWindow(hwnd);
     }
 }
