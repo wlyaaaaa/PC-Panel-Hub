@@ -39,6 +39,9 @@ namespace TURZX.SideScreen
         [DataMember(Name = "fps")]
         public FpsSnapshot Fps { get; set; }
 
+        [DataMember(Name = "ai_usage")]
+        public AiUsageSnapshot AiUsage { get; set; }
+
         [DataMember(Name = "memory")]
         public MemorySnapshot Memory { get; set; }
 
@@ -278,6 +281,22 @@ namespace TURZX.SideScreen
     }
 
     [DataContract]
+    public sealed class AiUsageSnapshot
+    {
+        [DataMember(Name = "busy")]
+        public bool Busy { get; set; }
+
+        [DataMember(Name = "speech")]
+        public bool Speech { get; set; }
+
+        [DataMember(Name = "cpu_percent")]
+        public double? CpuPercent { get; set; }
+
+        [DataMember(Name = "vram_gb")]
+        public double? VramGb { get; set; }
+    }
+
+    [DataContract]
     public sealed class FpsSnapshot
     {
         [DataMember(Name = "is_foreground_game")]
@@ -472,6 +491,9 @@ namespace TURZX.SideScreen
 
         [DataMember(Name = "ping_ms")]
         public double? PingMs { get; set; }
+
+        [DataMember(Name = "ping_history_ms")]
+        public double?[] PingHistoryMs { get; set; }
 
         [DataMember(Name = "jitter_ms")]
         public double? JitterMs { get; set; }

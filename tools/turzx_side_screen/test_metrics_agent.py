@@ -33,6 +33,7 @@ REQUIRED_SNAPSHOT_KEYS = {
     "physical_disks",
     "network",
     "top_processes",
+    "ai_usage",
     "health",
     "trust",
 }
@@ -43,6 +44,10 @@ class MetricsAgentTests(unittest.TestCase):
         trust_log_patcher = patch.object(metrics_agent, "_maybe_write_data_trust_log")
         trust_log_patcher.start()
         self.addCleanup(trust_log_patcher.stop)
+        # A real refresh from a previous snapshot test can publish into the next test's fake clock.
+        sensor_refresh = patch.object(metrics_agent, "_start_lhm_sensor_refresh_locked")
+        sensor_refresh.start()
+        self.addCleanup(sensor_refresh.stop)
         if hasattr(metrics_agent, "_reset_gpu_cache_for_tests"):
             metrics_agent._reset_gpu_cache_for_tests()
         if hasattr(metrics_agent, "_reset_lhm_cache_for_tests"):
@@ -70,7 +75,7 @@ class MetricsAgentTests(unittest.TestCase):
             ),
             patch.object(metrics_agent, "enumerate_disks", return_value=[fake_disk]),
             patch.object(metrics_agent, "read_physical_disks", return_value=[]),
-            patch.object(metrics_agent, "read_top_processes", return_value=[]),
+            patch.object(metrics_agent, "_read_process_snapshot", return_value={}),
             patch.object(
                 metrics_agent,
                 "read_network_snapshot",
@@ -282,11 +287,12 @@ class MetricsAgentTests(unittest.TestCase):
             "cpu": "read_cpu_snapshot", "gpu": "read_gpu_snapshot", "fps": "read_fps_snapshot",
             "memory": "read_memory_snapshot", "disks": "enumerate_disks",
             "physical_disks": "read_physical_disks", "network": "read_network_snapshot",
-            "top_processes": "read_top_processes",
+            "_apps": "_read_process_snapshot",
         }
         for cpu_stale, gpu_stale, fps_error in ((True, False, False), (False, True, False), (True, True, False), (False, False, False), (True, True, True)):
             with self.subTest(cpu=cpu_stale, gpu=gpu_stale, fps_error=fps_error), ExitStack() as stack:
                 fake = metrics_agent.empty_snapshot()
+                fake["_apps"] = {}
                 fake["cpu"].update(source="windows_api", status="ok", usage_percent=20.0)
                 fake["gpu"].update(source="nvml", status="stale" if gpu_stale else "ok", usage_percent=15.0, temperature_celsius=50.0)
                 fake["physical_disks"] = [{"source": "win32_cim+lhm_stale", "used_percent": 50.0}]
@@ -879,7 +885,7 @@ class MetricsAgentTests(unittest.TestCase):
             patch.object(metrics_agent, "enumerate_disks", return_value=[]),
             patch.object(metrics_agent, "read_physical_disks", return_value=[]),
             patch.object(metrics_agent, "read_network_snapshot", return_value=metrics_agent.empty_snapshot()["network"]),
-            patch.object(metrics_agent, "read_top_processes", return_value=[]),
+            patch.object(metrics_agent, "_read_process_snapshot", return_value={}),
             patch.object(metrics_agent, "read_lhm_sensor_snapshot", return_value={}),
             patch.object(metrics_agent, "_maybe_write_data_trust_log"),
         ):
@@ -1169,7 +1175,7 @@ class MetricsAgentTests(unittest.TestCase):
             patch.object(metrics_agent, "read_weather_snapshot", return_value=metrics_agent.empty_snapshot()["weather"]),
             patch.object(metrics_agent, "enumerate_disks", return_value=[]),
             patch.object(metrics_agent, "read_physical_disks", return_value=[]),
-            patch.object(metrics_agent, "read_top_processes", return_value=[]),
+            patch.object(metrics_agent, "_read_process_snapshot", return_value={}),
             patch.object(metrics_agent, "read_network_snapshot", return_value=metrics_agent.empty_snapshot()["network"]),
             patch.object(metrics_agent, "read_foreground_app", return_value=metrics_agent.empty_snapshot()["foreground_app"]),
             patch.object(metrics_agent, "read_cpu_snapshot", return_value=fake_cpu),
@@ -1230,7 +1236,7 @@ class MetricsAgentTests(unittest.TestCase):
             patch.object(metrics_agent, "enumerate_disks", return_value=[]),
             patch.object(metrics_agent, "read_physical_disks", return_value=[]),
             patch.object(metrics_agent, "read_network_snapshot", return_value=metrics_agent.empty_snapshot()["network"]),
-            patch.object(metrics_agent, "read_top_processes", return_value=[]),
+            patch.object(metrics_agent, "_read_process_snapshot", return_value={}),
             patch.object(metrics_agent, "read_lhm_sensor_snapshot", return_value={}),
             patch.object(metrics_agent, "_DPC_TIME_SAMPLER", SimpleNamespace(sample=lambda: None)),
             patch.object(metrics_agent, "_maybe_write_data_trust_log"),
@@ -1547,7 +1553,7 @@ class MetricsAgentTests(unittest.TestCase):
             patch.object(metrics_agent, "enumerate_disks", return_value=[]),
             patch.object(metrics_agent, "read_physical_disks", return_value=[]),
             patch.object(metrics_agent, "read_network_snapshot", side_effect=network_sampler.sample),
-            patch.object(metrics_agent, "read_top_processes", return_value=[]),
+            patch.object(metrics_agent, "_read_process_snapshot", return_value={}),
             patch.object(metrics_agent, "read_lhm_sensor_snapshot", return_value={}),
             patch.object(metrics_agent, "_maybe_write_data_trust_log"),
         ):
@@ -1650,6 +1656,38 @@ class MetricsAgentTests(unittest.TestCase):
         self.assertEqual("chrome.exe", processes[0]["name"])
         self.assertEqual(30.0, processes[0]["cpu_percent"])
         self.assertEqual(768.0, processes[0]["memory_mb"])
+
+    def test_ai_uses_all_matched_processes_and_preserves_missing_observations(self):
+        summarize = metrics_agent.summarize_ai_usage
+        self.assertIsNone(summarize([], {}, {}))
+        processes = [dict(pid=1, name="game.exe", cpu_percent=90)]
+        idle = summarize(processes, {1: {"3d": 90}}, {"pid_1_gpu": 8 * 1024**3})
+        self.assertFalse(idle["busy"])
+        self.assertIsNone(idle["vram_gb"])
+        processes.append(dict(pid=2, name="whisper-server", cpu_percent=0.2))
+        speech = summarize(processes, {}, {})
+        self.assertTrue(speech["speech"])
+        self.assertFalse(speech["busy"])
+        processes.append(dict(pid=3, name="Codex.exe", cpu_percent=1.5))
+        ai = summarize(processes, {}, {"pid_2_gpu": 3 * 1024**3, "pid_3_gpu": 1024**3, "pid_1_gpu": 99})
+        self.assertEqual((True, 1.7, 4.0), (ai["busy"], ai["cpu_percent"], ai["vram_gb"]))
+        with tempfile.TemporaryDirectory() as directory:
+            import top_processes_helper as helper
+            cache = Path(directory) / "apps.json"
+            with patch.object(metrics_agent, "TOP_PROCESSES_CACHE_PATH", cache):
+                helper.write_cache_atomic(cache, [], ai_usage=ai)
+                self.assertEqual(metrics_agent._read_process_snapshot()["ai_usage"], ai)
+                helper.write_cache_atomic(cache, [], generated_at_unix_ms=1, ai_usage=ai)
+                self.assertIsNone(metrics_agent._read_process_snapshot().get("ai_usage"))
+
+    def test_latency_history_gaps_and_never_fakes_a_zero(self):
+        history = metrics_agent._PanelHistory()
+        snapshot = metrics_agent.empty_snapshot()
+        with patch.object(metrics_agent.time, "monotonic", side_effect=[1, 2, 3, 4]):
+            for state, ping in (("live", 19), ("unavailable", None), ("stale", 19), ("live", 21)):
+                snapshot["network"].update(latency_status=state, ping_ms=ping)
+                history.update(snapshot)
+        self.assertEqual(snapshot["network"]["ping_history_ms"], [19, None, None, 21])
 
     def test_top_processes_reads_helper_cache_file_without_sampling(self):
         if hasattr(metrics_agent, "_reset_top_processes_cache_for_tests"):
@@ -1939,6 +1977,29 @@ class MetricsAgentTests(unittest.TestCase):
 
         self.assertEqual("error", fps["status"])
         self.assertIn("健康状态", fps["detail"])
+
+    @unittest.skipUnless(sys.platform == "win32", "foreground frame mapping is Windows-only")
+    def test_fresh_game_sample_immediately_wins_even_over_waiting_or_database_error(self):
+        def foreground(hwnd, pid):
+            pid._obj.value = 71
+
+        with patch.object(metrics_agent.ctypes, "WinDLL") as windows, patch.object(
+            metrics_agent, "_read_displayed_fps"
+        ) as live:
+            windows.return_value.GetForegroundWindow.return_value = 1
+            windows.return_value.GetWindowThreadProcessId.side_effect = foreground
+            fps = {"status": "waiting_frames"}
+            for rate in (None, 144, 0, None, 1200):
+                live.return_value = (71, rate, 0.2, 100.0, 141, 118)
+                metrics_agent._align_displayed_fps(fps, {"process_id": 71})
+                self.assertEqual(fps["status"], "waiting_frames" if rate is None else "active")
+                self.assertEqual(fps["current"], rate)
+                if rate is not None:
+                    self.assertEqual((fps["average"], fps["low_1_percent"]), (141, 118))
+                if rate == 0:
+                    self.assertIsNone(fps["frame_time_ms"])
+                if rate is None:
+                    fps["status"] = "error"
 
     def test_fps_snapshot_rendering_without_frames_is_waiting(self):
         timestamp = metrics_agent.dt.datetime.now(metrics_agent.dt.timezone.utc)
@@ -2453,7 +2514,7 @@ class MetricsAgentTests(unittest.TestCase):
             patch.object(metrics_agent, "read_weather_snapshot", return_value=metrics_agent.empty_snapshot()["weather"]),
             patch.object(metrics_agent, "enumerate_disks", return_value=[]),
             patch.object(metrics_agent, "read_physical_disks", return_value=[]),
-            patch.object(metrics_agent, "read_top_processes", return_value=[]),
+            patch.object(metrics_agent, "_read_process_snapshot", return_value={}),
             patch.object(metrics_agent, "read_network_snapshot", return_value=metrics_agent.empty_snapshot()["network"]),
             patch.object(metrics_agent, "read_foreground_app", return_value=metrics_agent.empty_snapshot()["foreground_app"]),
             patch.object(metrics_agent, "read_cpu_snapshot", return_value=metrics_agent.empty_snapshot()["cpu"]),

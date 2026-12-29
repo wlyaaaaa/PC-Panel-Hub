@@ -1022,6 +1022,21 @@ if ((Get-TurzxSnapshotStaleDecision -SnapshotStatus 'empty:TimeoutException' -Co
         $script:metricsClockMs += 5000
     }
     if ($script:maintenanceCalls -ne 4 -or $script:stackRestarts -ne 0 -or $heartbeatFailures -ne 0) { throw 'Collection stalls with verified frame progress must stay collector-only.' }
+    foreach ($resultStatus in @('blocked maintenance-in-progress', 'skipped watchdog paused')) {
+        $script:metricsLastAttemptUtc=[DateTime]::UtcNow.AddSeconds(-31)
+        $script:metricsClockMs += 5000
+        Invoke-TurzxMetricsRecovery -Probe
+        $script:metricsRecoveryProcess.HasExited=$true
+        Invoke-TurzxMetricsRecovery -Probe
+        Invoke-TurzxMetricsRecovery
+        if ($script:metricsRecoveryProcess) { throw 'No recovery may start while paused.' }
+        $script:metricsClockMs += 2000
+        Invoke-TurzxMetricsRecovery -Probe
+        if (-not $script:metricsRecoveryProcess) { throw "Health must be checked again immediately after $resultStatus." }
+        Stop-TurzxMetricsRecovery
+    }
+    $script:metricsClockMs += 5000
+    Write-Host 'PASS next-poll collector check after maintenance or pause'
     $snapshotStatus='fresh'; . $healthStep
     if ($consecutiveFailures -ne 0 -or $snapshotStaleHeartbeats -ne 0) { throw 'A fresh snapshot must clear the stale sequence.' }
     $script:metricsLastAttemptUtc=[DateTime]::UtcNow.AddSeconds(-31)

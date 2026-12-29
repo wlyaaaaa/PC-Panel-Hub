@@ -78,9 +78,10 @@ namespace TURZX.SideScreen
                 Hardware(cpu, gpu, false);
                 Hardware(cpu, gpu, true);
                 Line(240, 168, 240, 684, Color.White, 3);
-                Frames(fps);
+                NetworkSnapshot network = snapshot.Network ?? new NetworkSnapshot();
+                Frames(fps, snapshot.AiUsage, network);
                 Memory(snapshot.Memory ?? new MemorySnapshot(), gpu);
-                Network(snapshot.Network ?? new NetworkSnapshot());
+                Network(network);
                 Disks(snapshot.PhysicalDisks, snapshot.Alert);
                 Apps(snapshot.TopProcesses);
             }
@@ -475,10 +476,44 @@ namespace TURZX.SideScreen
                     }
             }
 
-            private void Frames(FpsSnapshot fps)
+            private void IdleCards(AiUsageSnapshot ai, NetworkSnapshot network)
+            {
+                Line(235, 708, 235, 817, Rule, 1.6f);
+                Text("AI 占用", 20, 726, 22, Ink);
+                Text("网络延迟", 258, 726, 22, Ink);
+                bool busy = ai != null && ai.Busy;
+                Dot(32, 756, 10, Green);
+                Text(busy ? "忙碌" : "空闲", 55, 765, 26, Ink);
+                string detail = ai == null ? "暂无占用数据" : ai.Speech && !busy ? "语音识别待命" :
+                    ai.CpuPercent.HasValue ? "CPU " + Number(ai.CpuPercent, "0.#", "%") :
+                    busy ? "正在运行" : "暂无任务";
+                if (ai != null && ai.VramGb.HasValue)
+                    detail += " · 占显存 " + Number(ai.VramGb, "0.0", " GB");
+                Text(detail, 20, 795, 15, Hex("#70727C"), 204);
+
+                bool measured = network.PingMs >= 0 && network.LatencyStatus != "stale";
+                string latency = measured ? Number(network.PingMs, "0.#", " ms") : "—";
+                if (network.LatencyStatus == "stale") latency += " · 已过期";
+                else if (network.PacketLossPercent > 0)
+                    latency += " · 丢包 " + Number(network.PacketLossPercent, "0.#", "%");
+                else if (measured && network.PacketLossPercent == 0 && network.JitterMs.HasValue)
+                    latency += network.JitterMs <= 5 ? " · 稳定" : " · 波动";
+                Text(latency, 258, 765, 25, Ink, 204);
+                if (!measured || network.PingHistoryMs == null) return;
+                double peak = network.PingHistoryMs.Max() ?? 0;
+                Chart(network.PingHistoryMs, 255, 834, 207, 54, Math.Max(1, peak), Green, minimum: -1);
+            }
+
+            private void Frames(FpsSnapshot fps, AiUsageSnapshot ai, NetworkSnapshot network)
             {
                 string status = FpsStatus(fps);
                 Fill(0, 847, Width, 4, Rule);
+                // The publisher already checked focus and freshness. Never add a second timer or game gate.
+                if (status == "waiting_frames" || status == "idle")
+                {
+                    IdleCards(ai, network);
+                    return;
+                }
                 if (status != "active")
                 {
                     string title = FpsStatusTitle(status);
