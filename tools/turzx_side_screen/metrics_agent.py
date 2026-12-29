@@ -491,7 +491,10 @@ def _assemble_snapshot(
     if "fps" not in values:
         failure = next((error["error"] for error in errors if error["component"] == "fps"), None)
         fps.update(status="error" if failure else "connecting", detail=failure)
+    read_issue = fps.pop("_read_issue", None)
     _align_displayed_fps(fps, snapshot["foreground_app"])
+    if read_issue and read_issue != fps["detail"]:
+        fps["detail"] = f"{fps['detail']}，{read_issue}"
     frames = fps.pop("_frame_samples", ())
     _frame_history(fps, frames, now_dt)
     # The overlay can supply live FPS even when the separate frame-time read failed.
@@ -768,7 +771,7 @@ def _trust_fps(fps: Any) -> dict[str, Any]:
         if data.get("current") != 0 and _parse_float(data.get("frame_time_ms")) is None:
             missing.append("frame_time")
             score = min(score, 80)
-        detail = "已收到帧数据"
+        detail = data.get("detail") or "已收到帧数据"
     elif status == "waiting_frames":
         score = 45
         missing.append("current")
@@ -2463,6 +2466,10 @@ async def _refresh_timeaudit_async() -> None:
     snapshot: dict[str, Any]
     try:
         snapshot = await _read_timeaudit_latest_snapshot_async()
+    except asyncio.CancelledError:
+        with _timeaudit_cache_lock:
+            _timeaudit_refreshing = False
+        raise
     except Exception as exc:
         snapshot = {
             "_status": "error",
@@ -2493,6 +2500,69 @@ def _reset_timeaudit_cache_for_tests() -> None:
         _timeaudit_refreshing = False
 
 
+_TIMEAUDIT_LATEST = """
+    SELECT h.timestamp, now() AS read_at,
+           h.measurement_quality -> 'frame_source' -> 'foreground_match' AS frame_match,
+           h.measurement_quality -> 'frame_source' ->> 'exe' AS frame_exe,
+           h.measurement_quality -> 'frame_source' ->> 'pid' AS frame_pid,
+           h.measurement_quality ? 'game_displayed_fps' AS game_sample,
+           (h.measurement_quality->'game_frame_histogram'->>'end')::timestamptz AS frame_at,
+           public.frame_rate(h.measurement_quality, h.average_fps, h.fps_capture_status,
+                             h.current_fps, h.frametime_jitter) AS current_fps,
+           CASE WHEN h.measurement_quality ? 'game_displayed_fps'
+                THEN (h.measurement_quality->>'game_fps_10s')::float8
+                ELSE public.frame_window(h.measurement_quality, h.average_fps, h.fps_capture_status,
+                                         h.current_fps, h.frametime_jitter) END AS average_fps,
+           h.one_percent_low_fps, h.fps_capture_status, h.fps_capture_detail
+    FROM public.fact_system_hardware AS h
+    ORDER BY timestamp DESC
+    LIMIT 1
+"""
+
+_TIMEAUDIT_HISTORY = """
+    SELECT p.timestamp, public.frame_peak_ms(p.measurement_quality, p.frametime_ms),
+           p.measurement_quality->'frame_source'->>'pid' = $3
+           AND p.measurement_quality->'frame_source'->>'foreground_match' = ($4::jsonb #>> '{}')
+    FROM public.fact_system_hardware AS p
+    WHERE p.timestamp > $1::timestamptz - interval '60 seconds' AND p.timestamp <= $2
+    ORDER BY p.timestamp DESC
+"""
+
+
+async def _query_timeaudit(conn) -> dict[str, Any]:
+    row = await conn.fetchrow(_TIMEAUDIT_LATEST)
+    if not row:
+        return {"_status": "idle", "_detail": "TimeAudit 尚无硬件样本"}
+    result = dict(row)
+    match = result.pop("frame_match", None)
+    exe = (result.pop("frame_exe", None) or "").lower()
+    result["frame_origin"] = (
+        "前台画面" if match == "true" else
+        "归属未知" if match != "false" else
+        "后台壁纸" if exe in {"wallpaper32.exe", "wallpaper64.exe"} else "后台画面"
+    )
+    result["_status"] = "ok"
+    # Use the same eligibility and focus checks as publication, on a disposable
+    # copy. Publication still checks the live mapping again after any focus change.
+    if result.get("frame_pid") is not None and match is not None:
+        fps = _fps_from_timeaudit(result)
+        if fps["status"] in {"idle", "stale"}:
+            return result
+        _align_displayed_fps(fps, {})
+        if fps["status"] == "active" and "_frame_samples" in fps:
+            # Anchor both ends to the first read, even if another batch just landed.
+            result["frame_samples"] = await conn.fetch(
+                _TIMEAUDIT_HISTORY, result["read_at"], result["timestamp"], result["frame_pid"], match
+            )
+    return result
+
+
+async def _close_timeaudit(conn) -> None:
+    # asyncpg opens a second connection to cancel a timed-out command. Immediate
+    # terminate() can strand its TLS handshake Future before it is awaited.
+    await asyncio.wait_for(conn.close(), timeout=TIMEAUDIT_CLOSE_TIMEOUT_SECONDS)
+
+
 async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
     if not TIMEAUDIT_DSN:
         return {
@@ -2506,76 +2576,43 @@ async def _read_timeaudit_latest_snapshot_async() -> dict[str, Any]:
 
     reuse = getattr(_timeaudit_worker, "runner", None) is not None
     conn = getattr(_timeaudit_worker, "conn", None)
-    if conn is None or conn.is_closed():
-        conn = await asyncpg.connect(
-            TIMEAUDIT_DSN,
-            timeout=TIMEAUDIT_CONNECT_TIMEOUT_SECONDS,
-            command_timeout=TIMEAUDIT_QUERY_TIMEOUT_SECONDS,
-        )
+    phase = "建连"
+    started = time.perf_counter()
+    try:
+        if conn is None or conn.is_closed():
+            conn = await asyncpg.connect(
+                TIMEAUDIT_DSN,
+                timeout=TIMEAUDIT_CONNECT_TIMEOUT_SECONDS,
+                command_timeout=TIMEAUDIT_QUERY_TIMEOUT_SECONDS,
+            )
+        phase = "查询"
+        started = time.perf_counter()
+        result = await asyncio.wait_for(_query_timeaudit(conn), timeout=TIMEAUDIT_QUERY_TIMEOUT_SECONDS)
+        result["_query_ms"] = (time.perf_counter() - started) * 1000
         if reuse:
             _timeaudit_worker.conn = conn
-    try:
-        row = await asyncio.wait_for(
-            conn.fetchrow(
-                """
-                SELECT h.timestamp,
-                       h.measurement_quality::jsonb -> 'frame_source' -> 'foreground_match' AS frame_match,
-                       h.measurement_quality::jsonb -> 'frame_source' ->> 'exe' AS frame_exe,
-                       h.measurement_quality -> 'frame_source' ->> 'pid' AS frame_pid,
-                       h.measurement_quality ? 'game_displayed_fps' AS game_sample,
-                       (h.measurement_quality->'game_frame_histogram'->>'end')::timestamptz AS frame_at,
-                       public.frame_rate(h.measurement_quality, h.average_fps, h.fps_capture_status,
-                                         h.current_fps, h.frametime_jitter) AS current_fps,
-                       CASE WHEN h.measurement_quality ? 'game_displayed_fps'
-                            THEN (h.measurement_quality->>'game_fps_10s')::float8
-                            ELSE public.frame_window(h.measurement_quality, h.average_fps, h.fps_capture_status,
-                                                     h.current_fps, h.frametime_jitter) END AS average_fps,
-                       h.one_percent_low_fps,
-                       ARRAY(
-                           SELECT ROW(p.timestamp, public.frame_peak_ms(p.measurement_quality, p.frametime_ms),
-                                      p.measurement_quality->'frame_source'->>'pid'
-                                        = h.measurement_quality->'frame_source'->>'pid'
-                                      AND p.measurement_quality->'frame_source'->>'foreground_match'
-                                        = h.measurement_quality->'frame_source'->>'foreground_match')
-                           FROM public.fact_system_hardware AS p
-                           WHERE p.timestamp > now() - interval '60 seconds'
-                           ORDER BY p.timestamp DESC
-                       ) AS frame_samples,
-                       h.fps_capture_status,
-                       h.fps_capture_detail
-                FROM public.fact_system_hardware AS h
-                ORDER BY timestamp DESC
-                LIMIT 1
-                """
-            ),
-            timeout=TIMEAUDIT_QUERY_TIMEOUT_SECONDS,
-        )
-    except (Exception, asyncio.CancelledError):
-        if reuse:
-            _timeaudit_worker.conn = None
-            conn.terminate()
-        raise
-    finally:
-        if not reuse:
+            return result
+    except (Exception, asyncio.CancelledError) as exc:
+        elapsed = (time.perf_counter() - started) * 1000
+        if isinstance(exc, TimeoutError):
+            detail = f"TimeAudit {phase}超时（{elapsed:.1f} ms）"
+        else:
+            lost = isinstance(exc, ConnectionError) or str(getattr(exc, "sqlstate", "")).startswith("08")
+            cause = f"{phase}时连接断开" if lost else f"{phase}失败"
+            detail = f"TimeAudit {cause}（{type(exc).__name__}，{elapsed:.1f} ms）"
+        _timeaudit_worker.conn = None
+        if phase == "查询":
             try:
-                await asyncio.wait_for(conn.close(), timeout=TIMEAUDIT_CLOSE_TIMEOUT_SECONDS)
-            except Exception:
-                pass
-
-    if not row:
-        return {
-            "_status": "idle",
-            "_detail": "TimeAudit 尚无硬件样本",
-        }
-    result = dict(row)
-    match = result.pop("frame_match", None)
-    exe = (result.pop("frame_exe", None) or "").lower()
-    result["frame_origin"] = (
-        "前台画面" if match == "true" else
-        "归属未知" if match != "false" else
-        "后台壁纸" if exe in {"wallpaper32.exe", "wallpaper64.exe"} else "后台画面"
-    )
-    result["_status"] = "ok"
+                await _close_timeaudit(conn)
+            except Exception as close_error:
+                detail += f"，关闭连接失败（{type(close_error).__name__}）"
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return {"_status": "error", "_detail": detail}
+    try:
+        await _close_timeaudit(conn)
+    except Exception as exc:
+        result["_close_error"] = f"TimeAudit 关闭连接失败（{type(exc).__name__}）"
     return result
 
 
@@ -2681,7 +2718,10 @@ def _align_displayed_fps(fps: dict[str, Any], app: dict[str, Any]) -> None:
 
 
 def read_fps_snapshot() -> dict[str, Any]:
-    timeaudit = read_timeaudit_latest_snapshot()
+    return _fps_from_timeaudit(read_timeaudit_latest_snapshot())
+
+
+def _fps_from_timeaudit(timeaudit: dict[str, Any]) -> dict[str, Any]:
     cache_status = (_empty_to_none(timeaudit.get("_status")) or "error").lower()
     capture_status = (
         _empty_to_none(timeaudit.get("fps_capture_status")) or ""
@@ -2706,6 +2746,8 @@ def read_fps_snapshot() -> dict[str, Any]:
         "detail": _empty_to_none(timeaudit.get("_detail")),
     }
     if cache_status in {"disabled", "connecting", "error"}:
+        if cache_status == "error":
+            base["_read_issue"] = base["detail"]
         return base
     if cache_status == "idle" and timeaudit.get("timestamp") is None:
         return base
@@ -2736,10 +2778,6 @@ def read_fps_snapshot() -> dict[str, Any]:
     )
     if sample_age > FPS_SAMPLE_FRESH_SECONDS:
         base["status"] = "stale"
-        base["detail"] = f"最近帧样本已过期（{sample_age:.1f}s）"
-        if refresh_error := timeaudit.get("_refresh_error"):
-            explanation = "读取超时" if refresh_error == "TimeoutError" else "读取失败"
-            base["detail"] = f"TimeAudit {explanation}，样本已过期（{sample_age:.1f}s）"
     elif current is not None:
         base["status"] = "active"
         base["detail"] = "TimeAudit 帧采集正常"
@@ -2764,6 +2802,22 @@ def read_fps_snapshot() -> dict[str, Any]:
     else:
         base["status"] = "error"
         base["detail"] = "TimeAudit 未提供帧采集健康状态"
+
+    if base["status"] == "stale" or timeaudit.get("_refresh_error"):
+        timestamp = timeaudit["timestamp"]
+        reason = timeaudit.get("_refresh_error")
+        if reason:
+            if reason == "TimeoutError":
+                reason = "TimeAudit 读取超时"
+            state = "缓存样本已过期" if base["status"] == "stale" else "沿用缓存样本"
+        else:
+            age_at_read = _sample_age_seconds(timestamp, timeaudit.get("read_at"))
+            state = "上游样本已过期" if age_at_read > FPS_SAMPLE_FRESH_SECONDS else "缓存样本已过期"
+            query_ms = timeaudit.get("_query_ms")
+            reason = "TimeAudit 查询成功" + (f"（{query_ms:.1f} ms）" if query_ms is not None else "")
+        base["_read_issue"] = base["detail"] = f"{reason}，{state}（{sample_age:.1f}s，原时刻 {timestamp}）"
+    if timeaudit.get("_close_error"):
+        base["_read_issue"] = base["detail"] = f"{base['detail']}，{timeaudit['_close_error']}"
     return base
 
 
@@ -4555,8 +4609,10 @@ class _MetricSource:
                 try:
                     self._sample(read, stop, runner)
                 finally:
-                    if conn := getattr(_timeaudit_worker, "conn", None):
-                        conn.terminate()
+                    # Runner cancels pending refreshes, which close their own connection.
+                    conn = getattr(_timeaudit_worker, "conn", None)
+                    if conn is not None and _timeaudit_worker.task.done():
+                        runner.run(_close_timeaudit(conn))
         else:
             self._sample(read, stop)
 

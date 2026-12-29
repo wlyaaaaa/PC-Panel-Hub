@@ -1,3 +1,5 @@
+import asyncio
+import gc
 import json
 from contextlib import ExitStack
 from pathlib import Path
@@ -8,7 +10,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2058,6 +2060,10 @@ class MetricsAgentTests(unittest.TestCase):
 
         self.assertEqual("stale", fps["status"])
         self.assertGreaterEqual(fps["sample_age_seconds"], 29.0)
+        cached = metrics_agent._fps_from_timeaudit(
+            {"_status": "ok", "timestamp": timestamp, "read_at": timestamp, "_query_ms": 2.4}
+        )
+        self.assertIn("查询成功（2.4 ms），缓存样本已过期", cached["detail"])
 
     def test_fps_snapshot_propagates_collection_error(self):
         with patch.object(
@@ -2216,6 +2222,109 @@ class MetricsAgentTests(unittest.TestCase):
             result = metrics_agent.asyncio.run(metrics_agent._read_timeaudit_latest_snapshot_async())
 
         self.assertEqual(("ok", 80), (result["_status"], result["current_fps"]))
+
+    @unittest.skipUnless(sys.platform == "win32", "foreground frame mapping is Windows-only")
+    def test_timeaudit_history_only_for_frames_the_panel_can_use(self):
+        now = metrics_agent.dt.datetime.now(metrics_agent.dt.timezone.utc)
+        row = dict(timestamp=now, read_at=now, frame_pid="71", frame_match="true",
+                   game_sample=True, fps_capture_status="active", current_fps=144)
+        peaks = [(now, 7, True), (now, 9, True), (now, 12, False), (now, 30, True)]
+        conn = SimpleNamespace(fetchrow=AsyncMock(), fetch=AsyncMock(return_value=peaks))
+
+        def read(**changes):
+            conn.fetchrow.return_value = dict(row, **changes)
+            return asyncio.run(metrics_agent._query_timeaudit(conn))
+
+        with patch.object(metrics_agent.ctypes, "WinDLL") as windows, patch.object(
+            metrics_agent, "_read_displayed_fps", return_value=None
+        ) as live:
+            windows.return_value.GetForegroundWindow.return_value = 1
+            windows.return_value.GetWindowThreadProcessId.side_effect = (
+                lambda hwnd, pid: setattr(pid._obj, "value", 71)
+            )
+            read(fps_capture_status="gated_idle", current_fps=0, game_sample=False)
+            read(fps_capture_status="waiting_frames", current_fps=None, game_sample=False)
+            read(frame_pid="72")
+            live.return_value = (71, 144, 0.2, now.timestamp(), 142, 118)
+            read(fps_capture_status="gated_idle", current_fps=0, game_sample=False)
+            read(frame_pid="72")
+            read(timestamp=now - metrics_agent.dt.timedelta(seconds=11))
+            conn.fetch.assert_not_awaited()
+            self.assertNotIn("frame_peak_ms", conn.fetchrow.await_args.args[0])
+
+            fps = metrics_agent._fps_from_timeaudit(read())
+            conn.fetch.assert_awaited_once_with(metrics_agent._TIMEAUDIT_HISTORY, now, now, "71", "true")
+            metrics_agent._align_displayed_fps(fps, {"process_id": 71})
+            metrics_agent._frame_history(fps, fps["_frame_samples"], now)
+            self.assertEqual(("active", 144, 9), (fps["status"], fps["current"], fps["max_frame_time_ms"]))
+            self.assertEqual([None] * 59 + [9], fps["frame_time_history_ms"])
+            live.return_value = (71, 0, 0.2, now.timestamp(), 142, 118)
+            self.assertEqual(peaks, read(current_fps=0)["frame_samples"])
+
+            stale = read(timestamp=now - metrics_agent.dt.timedelta(seconds=11))
+            stale["_query_ms"] = 12.3
+            snapshot = metrics_agent._assemble_snapshot(
+                {"fps": metrics_agent._fps_from_timeaudit(stale)}, [], {}, (metrics_agent.dt.timezone.utc, 1), None
+            )
+            self.assertEqual(("active", 0), (snapshot["fps"]["status"], snapshot["fps"]["current"]))
+            item = next(x for x in snapshot["trust"]["items"] if x["component"] == "fps")
+            self.assertIn("查询成功（12.3 ms），上游样本已过期", item["detail"])
+            self.assertNotIn("_read_issue", snapshot["fps"])
+
+    def test_timeaudit_disconnection_drains_cancel_handshake_and_recovers_first_row(self):
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            unhandled = []
+            loop.set_exception_handler(lambda _, ctx: unhandled.append(ctx["message"]))
+            now = metrics_agent.dt.datetime.now(metrics_agent.dt.timezone.utc)
+            old = now - metrics_agent.dt.timedelta(seconds=11)
+            row = dict(timestamp=old, read_at=now, fps_capture_status="active", current_fps=64)
+
+            async def interrupted(query):
+                # The driver opens a separate connection to cancel a timed-out query.
+                interrupted_conn.handshake = loop.create_future()
+                loop.call_soon(interrupted_conn.handshake.set_exception, ConnectionError("unexpected connection_lost() call"))
+                raise TimeoutError
+
+            async def close():
+                await interrupted_conn.handshake
+
+            failed = SimpleNamespace(fetchrow=AsyncMock(side_effect=[row, ConnectionResetError()]),
+                                     close=AsyncMock(), is_closed=lambda: False)
+            interrupted_conn = SimpleNamespace(fetchrow=interrupted, close=close)
+            good = SimpleNamespace(fetchrow=AsyncMock(return_value=dict(row, timestamp=now, current_fps=120)))
+            driver = SimpleNamespace(connect=AsyncMock(side_effect=[
+                failed, TimeoutError(), ConnectionError(), interrupted_conn, good
+            ]))
+            worker = SimpleNamespace(runner=True)
+            with (
+                patch.object(metrics_agent, "_timeaudit_worker", worker),
+                patch.object(metrics_agent, "_optional_import", return_value=driver),
+                patch.object(metrics_agent, "TIMEAUDIT_DSN", "postgresql://local/test"),
+            ):
+                for reason in ("上游样本已过期", "查询时连接断开", "建连超时", "建连时连接断开", "查询超时"):
+                    await metrics_agent._refresh_timeaudit_async()
+                    fps = metrics_agent.read_fps_snapshot()
+                    self.assertEqual("stale", fps["status"])
+                    self.assertIn(reason, fps["detail"])
+                    self.assertIn("ms", fps["detail"])
+                    self.assertIn(str(old), fps["detail"])
+                failed.close.assert_awaited_once()
+                self.assertIn("关闭连接失败", fps["detail"])
+                self.assertIsNone(worker.conn)
+                del interrupted_conn.handshake
+                await metrics_agent._refresh_timeaudit_async()
+                fps = metrics_agent.read_fps_snapshot()
+                self.assertEqual(("active", 120), (fps["status"], fps["current"]))
+                self.assertNotIn("_read_issue", fps)
+                self.assertIs(worker.conn, good)
+                gc.collect()
+                await asyncio.sleep(0)
+                self.assertEqual([], unhandled)
+
+        metrics_agent._reset_timeaudit_cache_for_tests()
+        self.addCleanup(metrics_agent._reset_timeaudit_cache_for_tests)
+        asyncio.run(exercise())
 
     def test_gpu_snapshot_falls_back_with_stable_schema_when_sources_fail(self):
         with (

@@ -32,8 +32,13 @@ PC Panel Hub is intentionally split into small local processes:
      reporting the missing foreground frame. GPU
      activity alone does not identify a game or prove the collector failed.
      Read errors, unavailable GPU telemetry and stale samples remain distinct.
-     The FPS worker reuses one read connection, discards it on errors and
-     reconnects on the next refresh. The database rate comes from TimeAudit's
+     The FPS worker reuses one read connection. On a query failure it allows
+     up to one second for the driver to finish cancellation and close, then
+     reconnects on the next refresh. The latest row and optional 60-second
+     peak history share one three-second query budget. The history read uses
+     the first query's clock and latest timestamp as bounds. It runs only
+     when the source can supply an active history. Publication rechecks focus
+     and the live mapping independently. The database rate comes from TimeAudit's
      `public.frame_rate`. The card keeps the hardware row's foreground,
      background wallpaper or unknown attribution.
    - The large game number reads the existing `TimeAuditGameDisplayedFPS`
