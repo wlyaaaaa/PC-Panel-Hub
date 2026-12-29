@@ -59,7 +59,7 @@ SMALL_REMOVABLE_DISK_BYTES = 32_000_000_000
 NETWORK_LATENCY_TTL_SECONDS = 2.0
 NETWORK_PING_TIMEOUT_MS = 1000
 NETWORK_JITTER_MAX_GAP_SECONDS = 15.0
-NETWORK_PING_TARGET = "223.5.5.5"
+NETWORK_PING_TARGET = "223.6.6.6"
 NETWORK_INTERFACE_CACHE_TTL_SECONDS = 300.0
 NETWORK_INTERFACE_FAILURE_TTL_SECONDS = 30.0
 # The collector writes the hardware/FPS lane every second. Keep this cache
@@ -3614,11 +3614,13 @@ class NetworkRateSampler:
         self._last: tuple[float, int, int, str] | None = None
 
     def sample(self) -> dict[str, Any]:
+        return _with_panel_latency(self.sample_rates(), self.sample_latency())
+
+    def sample_rates(self) -> dict[str, Any]:
         current = self._safe_read_counters()
         timestamp = self._now()
         rx_rate = None
         tx_rate = None
-        latency = self.sample_latency()
 
         if current is not None:
             rx_total = _parse_counter_int(_network_counter_field(current, "bytes_recv"))
@@ -3650,31 +3652,18 @@ class NetworkRateSampler:
             # cannot report an average that spans the unobserved interval.
             self._last = None
 
-        source_parts = []
+        source = "fallback"
         if current is not None:
-            source_parts.append(
-                _empty_to_none(_network_counter_field(current, "source")) or "psutil"
-            )
-        if latency.get("source") == "ping":
-            source_parts.append("ping")
+            source = _empty_to_none(_network_counter_field(current, "source")) or "psutil"
 
         return {
             "rx_bytes_per_sec": rx_rate,
             "tx_bytes_per_sec": tx_rate,
             "download_bytes_per_second": rx_rate,
             "upload_bytes_per_second": tx_rate,
-            "ping_ms": latency.get("ping_ms"),
-            # The panel has no separate stale label for jitter after a lost reply.
-            "jitter_ms": (
-                latency.get("jitter_ms")
-                if latency.get("ping_ms") is not None and latency.get("jitter_sample_count", 0) >= 2
-                else None
-            ),
-            "packet_loss_percent": latency.get("packet_loss_percent"),
-            "latency_status": latency.get("status"),
             "addresses": _local_addresses(),
             "interface_name": interface_name,
-            "source": "+".join(source_parts) if source_parts else "fallback",
+            "source": source,
         }
 
     def _safe_read_counters(self) -> Any | None:
@@ -3751,12 +3740,13 @@ def _select_public_egress_interface(candidates: list[dict[str, Any]]) -> str | N
         if route_metric is None or interface_metric is None:
             continue
         eligible.append((route_metric + interface_metric, alias))
-    if not eligible:
-        return None
-    eligible.sort(key=lambda item: (item[0], item[1].casefold()))
-    best_metric = eligible[0][0]
+    return _best_egress(eligible)
+
+
+def _best_egress(eligible: list[tuple[float, str]], preferred: str | None = None) -> str | None:
+    best_metric = min((metric for metric, _ in eligible), default=None)
     best = [alias for metric, alias in eligible if metric == best_metric]
-    return best[0] if len(best) == 1 else None
+    return best[0] if len(best) == 1 else preferred if preferred in best else None
 
 
 def _cached_public_network_interface() -> str | None:
@@ -3866,6 +3856,92 @@ def _parse_counter_int(value: Any) -> int | None:
         return None
 
 
+def _with_panel_latency(rates: dict[str, Any], latency: dict[str, Any]) -> dict[str, Any]:
+    # The panel has no separate stale label for jitter after a lost reply.
+    valid = latency.get("ping_ms") is not None and latency.get("jitter_sample_count", 0) >= 2
+    source = rates.get("source")
+    return {
+        **rates, "source": _append_source(source, "ping") if latency.get("source") == "ping" else source,
+        "ping_ms": latency.get("ping_ms"), "jitter_ms": latency.get("jitter_ms") if valid else None,
+        "packet_loss_percent": latency.get("packet_loss_percent"), "latency_status": latency.get("status", "unavailable"),
+    }
+
+
+class _IfRow2(ctypes.Structure):
+    # MIB_IF_ROW2 (netioapi.h). Keep the unused fields for native alignment.
+    _fields_ = [
+        ("luid", ctypes.c_uint64), ("index", wintypes.DWORD), ("guid", ctypes.c_ubyte * 16),
+        ("alias", ctypes.c_wchar * 257), ("description", ctypes.c_wchar * 257),
+        ("address_length", wintypes.DWORD), ("addresses", ctypes.c_ubyte * 64),
+        ("mtu", wintypes.DWORD), ("kind", wintypes.DWORD), ("tunnel", wintypes.DWORD),
+        ("media_and_access", wintypes.DWORD * 4), ("flags", ctypes.c_ubyte),
+        ("status", wintypes.DWORD), ("admin", wintypes.DWORD), ("media_state", wintypes.DWORD),
+        ("network", ctypes.c_ubyte * 16), ("connection", wintypes.DWORD), ("statistics", ctypes.c_uint64 * 20),
+    ]
+
+
+class _ForwardRow2(ctypes.Structure):
+    # MIB_IPFORWARD_ROW2 with an IP_ADDRESS_PREFIX and a SOCKADDR_INET next hop.
+    _fields_ = [("luid", ctypes.c_uint64), ("index", wintypes.DWORD), ("prefix", wintypes.DWORD * 8),
+                ("next_hop", wintypes.DWORD * 7), ("attributes", wintypes.DWORD * 8)]
+
+
+@dataclass(frozen=True)
+class _ProbePath:
+    interface: tuple[int, int, bytes, bytes, int]
+    source: int
+    target: int
+
+
+def _network_probe_path() -> _ProbePath | None:
+    """Read only the IPv4 default routes and the active physical NICs behind them."""
+    target = _network_ping_target()
+    if os.name != "nt":
+        return None
+    try:
+        packed = socket.inet_pton(socket.AF_INET, target)
+    except OSError:
+        packed = socket.inet_aton(socket.gethostbyname(target))
+    address = int.from_bytes(packed, "little")
+    api = ctypes.WinDLL("iphlpapi")
+    size = wintypes.DWORD(16384)
+    table = ctypes.create_string_buffer(size.value)
+    status = api.GetIpForwardTable(table, ctypes.byref(size), False)
+    if status == 122:  # ERROR_INSUFFICIENT_BUFFER
+        table = ctypes.create_string_buffer(size.value)
+        status = api.GetIpForwardTable(table, ctypes.byref(size), False)
+    if status:
+        return None
+    paths, costs = {}, []
+    # MIB_IPFORWARDROW has 14 DWORDs. On Vista+ Metric1 already includes the interface cost.
+    for offset in range(4, 4 + 56 * struct.unpack_from("<I", table)[0], 56):
+        dest, mask, _, hop, index, kind, _, _, _, metric = struct.unpack_from("<10I", table, offset)
+        if dest or mask or not hop or kind != 4 or metric == 0xFFFFFFFF:
+            continue
+        nic = _IfRow2(index=index)
+        # MibIfEntryNormalWithoutStatistics avoids polling packet counters or drivers.
+        if api.GetIfEntry2Ex(2, ctypes.byref(nic)) or nic.status != 1 or nic.media_state == 2:
+            continue
+        if nic.kind not in (6, 71) or nic.tunnel or nic.flags & 3 != 1:  # Ethernet/WLAN, hardware, no filter
+            continue
+        # Ask Windows to choose a valid source on this interface, including multi-address NICs.
+        destination = (wintypes.DWORD * 7)(socket.AF_INET, address)  # SOCKADDR_INET
+        source, route = (wintypes.DWORD * 7)(), _ForwardRow2()
+        if api.GetBestRoute2(None, index, None, destination, 0, ctypes.byref(route), source):
+            continue
+        if route.luid != nic.luid or route.index != index or route.next_hop[1] != hop or source[0] & 0xFFFF != socket.AF_INET:
+            continue
+        ip = ipaddress.IPv4Address(bytes(source)[4:8])
+        if ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast:
+            continue
+        identity = (index, nic.luid, bytes(nic.guid), bytes(nic.network), hop)
+        paths[nic.alias] = _ProbePath(identity, source[1], address)
+        costs.append((metric, nic.alias))
+    chosen = paths.get(_best_egress(costs, _configured_public_network_interface()))
+    # IcmpSendEcho2Ex binds by address, so the source must identify one physical NIC.
+    return chosen if chosen and sum(p.source == chosen.source for p in paths.values()) == 1 else None
+
+
 class NetworkLatencySampler:
     def __init__(
         self,
@@ -3874,10 +3950,17 @@ class NetworkLatencySampler:
         ttl_seconds: float = NETWORK_LATENCY_TTL_SECONDS,
         wall_time: Callable[[], float] | None = None,
     ):
-        self._read_ping_ms = read_ping_ms or _read_ping_ms
+        self._read_ping_ms = read_ping_ms
         self._now = now or time.monotonic
         self._ttl_seconds = ttl_seconds
         self._wall_time = wall_time or time.time
+        self._lock = threading.Lock()
+        self._refreshing = False
+        self._refresh_thread: threading.Thread | None = None
+        self._reset_path(None)
+
+    def _reset_path(self, path: _ProbePath | None) -> None:
+        self._path = path
         self._last_result: dict[str, Any] | None = None
         self._last_expires_at = 0.0
         self._stale_at = 0.0
@@ -3885,17 +3968,25 @@ class NetworkLatencySampler:
         self._outcome_history: deque[bool] = deque(maxlen=15)
         self._attempt_times: deque[tuple[float, float]] = deque(maxlen=15)
         self._success_times: deque[tuple[float, float]] = deque(maxlen=15)
-        self._lock = threading.Lock()
-        self._refreshing = False
-        self._refresh_thread: threading.Thread | None = None
+
+    def _check_path(self) -> None:
+        try:
+            current = _network_probe_path()
+        except (OSError, ValueError, AttributeError):
+            current = None
+        if current != self._path:
+            self._reset_path(current)
 
     def sample(self) -> dict[str, Any]:
-        now = self._now()
         with self._lock:
+            if self._read_ping_ms is None:
+                self._check_path()
+            now = self._now()
             if self._last_result is not None and now < self._last_expires_at:
                 return dict(self._last_result)
 
-            if not self._refreshing:
+            ready = self._read_ping_ms is not None or self._path is not None
+            if ready and not self._refreshing:
                 # Retry attempts must not keep an old observation fresh indefinitely.
                 self._stale_at = min(self._stale_at, now + NETWORK_PING_TIMEOUT_MS / 1000)
                 self._start_refresh_locked()
@@ -3905,8 +3996,8 @@ class NetworkLatencySampler:
                     "ping_ms": None,
                     "jitter_ms": None,
                     "packet_loss_percent": None,
-                    "source": "ping",
-                    "status": "connecting",
+                    "source": "ping" if ready else "fallback",
+                    "status": "connecting" if ready else "unavailable",
                     **self._observation_metadata(),
                 }
             result = dict(self._last_result)
@@ -3916,12 +4007,12 @@ class NetworkLatencySampler:
 
     def _start_refresh_locked(self) -> None:
         self._refreshing = True
-        self._refresh_thread = threading.Thread(target=self._refresh, daemon=True)
+        self._refresh_thread = threading.Thread(target=self._refresh, args=(self._path,), daemon=True)
         self._refresh_thread.start()
 
-    def _refresh(self) -> None:
+    def _refresh(self, path: _ProbePath | None = None) -> None:
         try:
-            ping_ms = _round_float_or_none(self._read_ping_ms())
+            ping_ms = _round_float_or_none(self._read_ping_ms() if self._read_ping_ms else _read_ping_ms(path))
         except Exception:
             with self._lock:
                 self._refreshing = False
@@ -3929,6 +4020,11 @@ class NetworkLatencySampler:
         completed_at = self._now()
         observed_at = self._wall_time()
         with self._lock:
+            if path is not None:
+                self._check_path()
+                if path is not self._path:  # Also discard a late reply after A -> B -> A.
+                    self._refreshing = False
+                    return
             succeeded = ping_ms is not None
             self._outcome_history.append(succeeded)
             self._attempt_times.append((observed_at, completed_at))
@@ -3940,18 +4036,11 @@ class NetworkLatencySampler:
                     self._success_times.clear()
                 self._history.append(ping_ms)
                 self._success_times.append((observed_at, completed_at))
-            failures = sum(1 for outcome in self._outcome_history if not outcome)
-            packet_loss = round(
-                failures / len(self._outcome_history) * 100.0,
-                1,
-            )
+            failures = self._outcome_history.count(False)
+            packet_loss = round(failures / len(self._outcome_history) * 100.0, 1)
             self._last_result = {
                 "ping_ms": ping_ms,
-                "jitter_ms": (
-                    _network_jitter(self._history)
-                    if self._history
-                    else None
-                ),
+                "jitter_ms": _network_jitter(self._history) if self._history else None,
                 "packet_loss_percent": packet_loss,
                 "source": "ping",
                 "status": "live" if succeeded else "unavailable",
@@ -3983,19 +4072,24 @@ def _network_jitter(history: deque[float]) -> float:
     return round(sum(diffs) / len(diffs), 1)
 
 
-def _read_ping_ms() -> float | None:
-    address = int.from_bytes(socket.inet_aton(socket.gethostbyname(_network_ping_target())), "little")
+def _read_ping_ms(path: _ProbePath | None = None) -> float | None:
+    path = path or _network_probe_path()
+    if path is None or not path.source:
+        raise OSError("No unambiguous physical IPv4 source")
     api = ctypes.WinDLL("iphlpapi", use_last_error=True)
     api.IcmpCreateFile.restype = wintypes.HANDLE
     api.IcmpCloseHandle.argtypes = (wintypes.HANDLE,)
-    api.IcmpSendEcho.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.WORD,
-                                ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD)
+    api.IcmpSendEcho2Ex.restype = wintypes.DWORD
+    api.IcmpSendEcho2Ex.argtypes = (
+        wintypes.HANDLE, wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.WORD, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD)
     handle = api.IcmpCreateFile()
     if not handle or handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     payload, reply = ctypes.create_string_buffer(32), (wintypes.DWORD * 128)()
     try:
-        count = api.IcmpSendEcho(handle, address, payload, 32, None, reply, ctypes.sizeof(reply), NETWORK_PING_TIMEOUT_MS)
+        count = api.IcmpSendEcho2Ex(handle, None, None, None, path.source, path.target, payload, 32,
+                                    None, reply, ctypes.sizeof(reply), NETWORK_PING_TIMEOUT_MS)
         if not count and (status := ctypes.get_last_error()) not in {11002, 11003, 11010}:
             raise ctypes.WinError(status)
         # ICMP_ECHO_REPLY starts with address, status and round trip time (ms).
@@ -4005,13 +4099,9 @@ def _read_ping_ms() -> float | None:
 
 
 def _network_ping_target() -> str:
-    config = _load_config()
-    network = config.get("network")
-    if isinstance(network, dict):
-        target = _empty_to_none(network.get("pingHost"))
-        if target is not None:
-            return target
-    return NETWORK_PING_TARGET
+    network = _load_config().get("network")
+    target = _empty_to_none(network.get("pingHost")) if isinstance(network, dict) else None
+    return target or NETWORK_PING_TARGET
 
 
 _NETWORK_SAMPLER = NetworkRateSampler()
@@ -4487,6 +4577,9 @@ class SnapshotSampler:
     def _run(self) -> None:
         started = last_sample = time.monotonic()
         collectors = _snapshot_collectors(nonblocking_gpu=True)
+        # The dedicated latency worker supplies both views, independent of rate collection.
+        if collectors.get("network") is read_network_snapshot:
+            collectors["network"] = _NETWORK_SAMPLER.sample_rates
         sources = {
             key: _MetricSource(key, read, self._stop)
             for key, read in {
@@ -4522,6 +4615,9 @@ class SnapshotSampler:
                     value = _gpu_with_age(value, value["sample_age_seconds"] + (now - completed_at))
                 values[key] = value
         dpc = values.get("dpc", {})
+        if "network" in collectors:
+            rates = values.get("network") or empty_snapshot()["network"]
+            values["network"] = _with_panel_latency(rates, values.get("latency", {}))
         snapshot = _assemble_snapshot(
             {key: values[key] for key in collectors if key in values}, errors, values.get("lhm", {}),
             values.get("settings", (DEFAULT_DISPLAY_TZINFO, None)), dpc.get("dpc_usage_percent"),
