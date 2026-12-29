@@ -4,61 +4,124 @@ using HS2.CrystalOverlay.Core;
 
 namespace HS2_CrystalOverlay;
 
-internal sealed class AiPendingSource
+internal sealed class AiPendingSource(string settingsPath, Action<string> log, Func<DateTimeOffset>? utcNow = null)
 {
     private sealed record Entry(string Id, string Title, string Detail, DateTimeOffset At,
-        DateTimeOffset From = default, DateTimeOffset? Until = null);
-    private sealed record Batch(DateTime Stamp, DateTime RelatedStamp, DateTime PageStamp, Entry[] Entries);
+        DateTimeOffset From = default, DateTimeOffset? Until = null, string? Page = null, string? Key = null);
+    private sealed record Batch(DateTime Stamp, DateTime RelatedStamp, DateTime PageStamp, Entry[] Entries,
+        string? Page, DateTime BindingStamp);
 
-    private readonly Dictionary<string, Batch> batches = [];
-    private readonly Dictionary<string, (DateTime Stamp, string Path)> bindings = [];
+    private Dictionary<string, Batch> batches = [];
+    private HashSet<string> failures = [];
+    private JsonElement config;
+    private FileInfo[] bindings = [];
     private HashSet<string>? previous;
 
     internal IReadOnlyList<AiPendingQuestion> Read()
     {
-        using var settings = Open(Path.Combine(AppContext.BaseDirectory, "..", "ai-pending.json"));
-        var config = settings.RootElement;
+        var lastFailures = failures;
+        failures = [];
+        Dictionary<string, Batch> next = [];
+        config = TryRead("settings", () =>
+        {
+            using var settings = Open(settingsPath);
+            return settings.RootElement.Clone();
+        }, config);
+        if (config.ValueKind == JsonValueKind.Undefined) return [];
         string state = Text(config, "stateDirectory"), directory = Text(config, "reportsDirectory");
         var roots = Path.Combine(state, "ai-root-turns.json");
+        var chats = Path.Combine(state, "cockpit-notify.json");
+        var registry = Text(config, "registry");
         List<Entry> all = [];
-        Collect(Path.Combine(state, "cockpit-notify.json"), roots, path => Chats(path, roots));
-        Collect(Text(config, "registry"), null, Choices);
-        if (Directory.Exists(directory))
+        all.AddRange(Collect("chat", chats, old =>
         {
-            foreach (var binding in new DirectoryInfo(directory).EnumerateFiles("live-*.path"))
+            var rootStamp = Stamp(roots);
+            return rootStamp == default ? null : Load(old, chats, rootStamp, () => Chats(chats, roots));
+        }));
+        var choices = Collect("registry", registry, old => Load(old, registry, default, () => Choices(registry)));
+        // Registry answers are authoritative even if a page supplying question text is locked.
+        Dictionary<string, string> details = [];
+        foreach (var group in choices.Where(q => q.Page != null).GroupBy(q => q.Page!))
+        {
+            var texts = Collect("report", group.Key, old => Load(old, group.Key, next[registry].Stamp, () =>
             {
-                if (!bindings.TryGetValue(binding.Name, out var page) || page.Stamp != binding.LastWriteTimeUtc)
-                    bindings[binding.Name] = page = (binding.LastWriteTimeUtc, File.ReadAllText(binding.FullName).Trim());
-                var folder = Path.ChangeExtension(page.Path, "files");
-                var answers = Path.Combine(folder, "answers.json");
-                Collect(Path.Combine(folder, "live.json"), answers, path => LivePage(path, page.Path, answers),
-                    File.GetLastWriteTimeUtc(page.Path));
-            }
+                var html = ReadHtml(group.Key);
+                return group.Select(q => q with { Detail = Field(html, q.Key!, "ask") });
+            }));
+            foreach (var text in texts) details[text.Id] = text.Detail;
         }
+        foreach (var q in choices)
+            all.Add(q.Page == null ? q : q with { Detail = details.GetValueOrDefault(q.Id, "") });
 
-        var now = DateTimeOffset.UtcNow;
+        bindings = TryRead("directory", () =>
+        {
+            try { return directory.Length == 0 ? [] : new DirectoryInfo(directory).GetFiles("live-*.path"); }
+            catch (DirectoryNotFoundException) { return []; }
+        }, bindings);
+        foreach (var binding in bindings)
+            all.AddRange(Collect("live", binding.FullName, old =>
+            {
+                var stamp = binding.LastWriteTimeUtc;
+                var page = old?.BindingStamp == stamp ? old.Page! : File.ReadAllText(binding.FullName).Trim();
+                if (page.Length == 0 || !Path.HasExtension(page)) throw new FormatException();
+                var folder = Path.ChangeExtension(page, "files");
+                var file = Path.Combine(folder, "live.json");
+                var answers = Path.Combine(folder, "answers.json");
+                var receipt = Stamp(answers);
+                return Load(old, file, receipt, () => LivePage(file, page, receipt == default ? null : answers),
+                    page, stamp);
+            }));
+        batches = next;
+        var now = utcNow?.Invoke() ?? DateTimeOffset.UtcNow;
         var current = all.Where(q => q.From <= now && (q.Until == null || q.Until > now))
             .Where(q => q.Detail.Length > 0).OrderByDescending(q => q.At).DistinctBy(q => q.Id)
             .Select(q => new AiPendingQuestion(q.Id, q.Title, q.Detail, previous?.Contains(q.Id) == false)).ToArray();
         previous = current.Select(q => q.Id).ToHashSet();
         return current;
 
-        void Collect(string file, string? related, Func<string, IEnumerable<Entry>> read, DateTime page = default)
+        Entry[] Collect(string kind, string key, Func<Batch?, Batch?> read)
         {
-            if (!File.Exists(file)) return;
-            var stamp = File.GetLastWriteTimeUtc(file);
-            var other = related == null ? default : File.GetLastWriteTimeUtc(related);
-            if (!batches.TryGetValue(file, out var batch) || batch.Stamp != stamp ||
-                batch.RelatedStamp != other || batch.PageStamp != page)
-                batches[file] = batch = new(stamp, other, page, read(file).ToArray());
-            all.AddRange(batch.Entries);
+            var old = batches.GetValueOrDefault(key);
+            var batch = TryRead(kind, () => read(old), old);
+            if (batch == null) return [];
+            next[key] = batch;
+            return batch.Entries;
         }
+
+        T TryRead<T>(string kind, Func<T> read, T fallback)
+        {
+            try { return read(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                or FormatException or ArgumentException or InvalidOperationException or NotSupportedException)
+            {
+                var message = $"Pending {kind}: {ex.GetType().Name}";
+                if (failures.Add(message) && !lastFailures.Contains(message)) log(message);
+                return fallback;
+            }
+        }
+    }
+
+    private static DateTime Stamp(string file)
+    {
+        // Unlike File.Exists, a timestamp query distinguishes access failures from missing files.
+        var stamp = file.Length == 0 ? default : File.GetLastWriteTimeUtc(file);
+        return stamp == DateTime.FromFileTimeUtc(0) ? default : stamp;
+    }
+
+    private static Batch? Load(Batch? old, string file, DateTime related, Func<IEnumerable<Entry>> read,
+        string? page = null, DateTime binding = default)
+    {
+        var stamp = Stamp(file);
+        var html = page == null ? default : Stamp(page);
+        if (stamp == default || page != null && html == default) return null;
+        if (old != null && old.Stamp == stamp && old.RelatedStamp == related && old.PageStamp == html &&
+            old.BindingStamp == binding && old.Page == page) return old;
+        return new(stamp, related, html, read().ToArray(), page, binding);
     }
 
     // Only the current, unarchived root turn can confirm a notification is still a question.
     private static IEnumerable<Entry> Chats(string file, string roots)
     {
-        if (!File.Exists(roots)) yield break;
         using var snapshot = Open(roots);
         using var waits = Waits(file, out var replies);
         using var partial = replies;
@@ -110,13 +173,22 @@ internal sealed class AiPendingSource
                 int open = buffer.AsSpan(0, size).LastIndexOf("\"open_ai_waits\""u8);
                 int partial = buffer.AsSpan(0, size).LastIndexOf("\"ai_partial_replies\""u8);
                 if (size < stream.Length && (open < 0 || partial < 0)) continue;
+                if (open < 0 || partial < 0)
+                {
+                    // Only a complete document can confirm a map is absent.
+                    var document = new Utf8JsonReader(buffer.AsSpan(0, size));
+                    while (document.Read()) { }
+                }
                 replies = Map(partial);
-                return Map(open);
+                try { return Map(open); }
+                catch { replies.Dispose(); throw; }
                 JsonDocument Map(int start)
                 {
                     if (start < 0) return JsonDocument.Parse("{}");
                     var tail = buffer.AsSpan(start, size - start);
-                    var reader = new Utf8JsonReader(tail[(tail.IndexOf((byte)':') + 1)..]);
+                    int colon = tail.IndexOf((byte)':');
+                    if (colon < 0) throw new JsonException();
+                    var reader = new Utf8JsonReader(tail[(colon + 1)..]);
                     return JsonDocument.ParseValue(ref reader);
                 }
             }
@@ -156,29 +228,29 @@ internal sealed class AiPendingSource
                 var stems = Get(Get(item, "delivery_origin"), "question_text_by_id");
                 // PC-only and multi-select reports can register just the question IDs.
                 var page = Text(item, "report_path");
-                string? html = null;
                 foreach (var q in states.EnumerateObject())
                 {
                     if (Set(q.Value, "answered_at") || Set(q.Value, "handled_at")) continue;
                     var text = list.GetValueOrDefault(q.Name) ?? Text(stems, q.Name);
-                    if (text.Length == 0 && !page.StartsWith(@"\\") && File.Exists(page))
-                        text = Field(html ??= File.ReadAllText(page), q.Name, "ask");
-                    active.Add(Question(q.Name, text));
+                    var entry = Question(q.Name, text);
+                    active.Add(text.Length == 0 && page.Length > 0 && !page.StartsWith(@"\\")
+                        ? entry with { Page = page, Key = q.Name } : entry);
                 }
             }
             else if (list.Count == 0) active.Add(Question("", Text(item, "plain_title", "title")));
             else foreach (var q in list) active.Add(Question(q.Key, q.Value));
         }
+        while (reader.Read()) { } // Don't commit a truncated registry after the last item.
         return active;
     }
 
-    private static IEnumerable<Entry> LivePage(string path, string page, string answers)
+    private static IEnumerable<Entry> LivePage(string path, string page, string? answers)
     {
         using var live = Open(path);
         var data = live.RootElement;
         var meta = Get(data, "live_metadata");
-        if (Text(meta, "project_status") != "active" || !File.Exists(page)) yield break;
-        using var receipt = File.Exists(answers) ? Open(answers) : null;
+        if (Text(meta, "project_status") != "active") yield break;
+        using var receipt = answers == null ? null : Open(answers);
         string report = Text(data, "report_id");
         var submitted = receipt != null && Text(receipt.RootElement, "report_id") == report
             ? Get(receipt.RootElement, "submitted") : default;
@@ -189,7 +261,7 @@ internal sealed class AiPendingSource
             if (Set(question, "settled")) continue;
             var key = Text(question, "id");
             var answer = Get(submitted, key);
-            var revision = Field(html ??= File.ReadAllText(page), key, "answer-revision");
+            var revision = Field(html ??= ReadHtml(page), key, "answer-revision");
             if (revision.Length == 0 || AnswerApplies(meta, question, answer, revision)) continue;
             yield return new($"live:{report}:{key}:{revision}", Text(data, "title"), Text(question, "ask", "title"),
                 Time(question, "added_at") ?? Time(meta, "updated_at") ?? default);
@@ -211,16 +283,30 @@ internal sealed class AiPendingSource
         return ArrayOf(answer, "values").All(v => values.Contains(v.ToString()));
     }
 
+    private static string ReadHtml(string page)
+    {
+        var html = File.ReadAllText(page);
+        var end = html.LastIndexOf('>');
+        if (end < 0 || html.LastIndexOf('<') > end ||
+            html.Contains("<html", StringComparison.OrdinalIgnoreCase)
+            && !html.Contains("</html>", StringComparison.OrdinalIgnoreCase)) throw new FormatException();
+        return html;
+    }
+
     private static string Field(string html, string key, string field)
     {
         int offset = html.LastIndexOf($"data-q=\"{key}\"", StringComparison.Ordinal);
         if (offset < 0) return "";
-        var tag = html.AsSpan(offset, html.IndexOf('>', offset) - offset);
+        var end = html.IndexOf('>', offset);
+        if (end < 0) throw new FormatException();
+        var tag = html.AsSpan(offset, end - offset);
         var prefix = $" data-{field}=\"";
         int index = tag.IndexOf(prefix);
-        if (index < 0) return "";
+        if (index < 0 || tag.Contains('<')) throw new FormatException();
         var value = tag[(index + prefix.Length)..];
-        return System.Net.WebUtility.HtmlDecode(value[..value.IndexOf('"')].ToString());
+        var quote = value.IndexOf('"');
+        if (quote < 0) throw new FormatException();
+        return System.Net.WebUtility.HtmlDecode(value[..quote].ToString());
     }
 
     private static FileStream ReadFile(string path) =>

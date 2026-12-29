@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\src\HS2.CrystalOverlay\AiPendingSource.cs" Link="AiPendingSource.cs" />
     <ProjectReference Include="..\..\src\HS2.CrystalOverlay.Core\HS2.CrystalOverlay.Core.csproj" />
   </ItemGroup>
 

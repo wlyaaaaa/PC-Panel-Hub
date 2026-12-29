@@ -19,7 +19,8 @@ public partial class App : Application
     private NetworkSourceCoordinator? deviceNetwork;
     private PhoneNotificationSourceCoordinator? phoneNotifications;
     private GlobalHotkeyCoordinator? hotkeys;
-    private readonly AiPendingSource pending = new();
+    private readonly AiPendingSource pending = new(
+        Path.Combine(AppContext.BaseDirectory, "..", "ai-pending.json"), RuntimeLog.Write);
     private DispatcherTimer? pendingTimer;
     private bool readingQuestions;
     private DateTimeOffset questionsRequestedUntil;
