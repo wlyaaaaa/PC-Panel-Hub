@@ -303,10 +303,7 @@ Get-ScheduledTask | Where-Object { $_.TaskName -in @('TURZX SideScreen','TURZX W
   Select-Object TaskName,State,@{Name='RunLevel';Expression={$_.Principal.RunLevel}}
 ```
 
-The installer also creates shortcuts for manual recovery/start:
-
-- Desktop: `TURZX SideScreen Start`
-- Start Menu / All apps: `TURZX SideScreen`
+The installer no longer creates Desktop (`TURZX SideScreen Start`) or Start Menu (`TURZX SideScreen`) shortcuts by default (retired on 2026-12-29; pass `-CreateShortcuts` or run `scripts\create-desktop-shortcut.ps1` only if you explicitly want manual shortcuts).
 
 The installer disables these old stock startup tasks if present:
 

@@ -6,7 +6,8 @@ param(
     [int]$IntervalMs = 3000,
     [switch]$HybridRefresh = $true,
     [switch]$FullFrame,
-    [switch]$DoNotDisableOldTasks
+    [switch]$DoNotDisableOldTasks,
+    [switch]$CreateShortcuts
 )
 
 Set-StrictMode -Version Latest
@@ -97,7 +98,7 @@ if (-not $DoNotDisableOldTasks) {
 }
 
 $shortcutScript = Join-Path $Root "scripts\create-desktop-shortcut.ps1"
-if (Test-Path -LiteralPath $shortcutScript) {
+if ($CreateShortcuts -and (Test-Path -LiteralPath $shortcutScript)) {
     try {
         $shortcutArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $shortcutScript, '-Root', $Root, '-IntervalMs', [string]$IntervalMs)
         if ($portWasExplicit) { $shortcutArguments += @('-Port', $Port) }
