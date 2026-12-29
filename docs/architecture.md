@@ -27,9 +27,12 @@ PC Panel Hub is intentionally split into small local processes:
      when available. If that counter is unavailable, it falls back to Win32
      `GetSystemTimes` busy time and then `psutil`.
    - Adds `trust` scoring to every snapshot.
-   - FPS `waiting_frames` means no fresh matching foreground frame. The idle
-     cards replace the waiting text. The trust log and live summary keep
-     reporting the missing foreground frame. GPU
+   - FPS `waiting_frames` means no fresh matching foreground frame. On normal
+     desktop without a foreground game, the idle cards replace the waiting text;
+     when a foreground game is confirmed (`is_foreground_game`), waiting for new
+     frames or encountering a frame-source error keeps the FPS slot and shows
+     the waiting/error reason instead of switching to the AI idle card. The
+     trust log and live summary keep reporting the missing foreground frame. GPU
      activity alone does not identify a game or prove the collector failed.
      Read errors, unavailable GPU telemetry and stale samples remain distinct.
      The FPS worker reuses one read connection. On a query failure it allows
@@ -70,7 +73,10 @@ PC Panel Hub is intentionally split into small local processes:
    - Before ranking, the same helper passes the complete process sample to
      the metrics agent's AI summary. It recognizes named desktop agents,
      local inference servers and speech workers. A Python process counts
-     only when it runs the speech module. No arguments are published.
+     when it runs the speech module (`-m zh_asr`) or is a `multiprocessing.spawn`
+     worker whose parent is a confirmed speech host. No arguments are published.
+     When no valid usage sample is available, the card displays "待更新" /
+     "暂无占用数据" instead of asserting idle.
      The summary uses total CPU share and, when available, the sum of
      dedicated GPU memory counters for matching PIDs. It never substitutes
      system RAM or the whole card's memory. The optional counter shares
@@ -83,10 +89,12 @@ PC Panel Hub is intentionally split into small local processes:
      the complete body. Rendering takes the latest snapshot immediately, showing cached
      values on a failed poll or an unavailable state before the first snapshot.
    - Renders 480x1920 bitmaps with `System.Drawing`.
-   - Only `idle` and `waiting_frames` use the middle strip for AI and latency.
-     The next active sample draws the original FPS strip immediately,
-     including confirmed zeroes and applications without a game flag. No
-     independent age check, polling, debounce or transition runs here.
+   - Only non-game `idle` and `waiting_frames` use the middle strip for AI and
+     latency; a confirmed foreground game waiting for frames keeps the FPS strip
+     with a waiting/source status hint. The next active sample draws the
+     original FPS strip immediately, including confirmed zeroes and applications
+     without a game flag. No independent age check, polling, debounce or
+     transition runs here.
      Connection, stale, disabled and error messages retain their own display.
      The green chart uses the last 60 seconds of published ping readings,
      with gaps for missed and stale samples. A failed reply leaves a dash.
