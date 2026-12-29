@@ -58,6 +58,7 @@ PHYSICAL_DISK_TOPOLOGY_FAILURE_TTL_SECONDS = 10.0
 SMALL_REMOVABLE_DISK_BYTES = 32_000_000_000
 NETWORK_LATENCY_TTL_SECONDS = 2.0
 NETWORK_PING_TIMEOUT_MS = 1000
+NETWORK_JITTER_MAX_GAP_SECONDS = 15.0
 NETWORK_PING_TARGET = "223.5.5.5"
 NETWORK_INTERFACE_CACHE_TTL_SECONDS = 300.0
 NETWORK_INTERFACE_FAILURE_TTL_SECONDS = 30.0
@@ -3932,6 +3933,11 @@ class NetworkLatencySampler:
             self._outcome_history.append(succeeded)
             self._attempt_times.append((observed_at, completed_at))
             if ping_ms is not None:
+                # Retain stale jitter at its original time until a reply arrives.
+                # Never bridge a gap beyond the telemetry freshness window.
+                if self._success_times and completed_at - self._success_times[-1][1] > NETWORK_JITTER_MAX_GAP_SECONDS:
+                    self._history.clear()
+                    self._success_times.clear()
                 self._history.append(ping_ms)
                 self._success_times.append((observed_at, completed_at))
             failures = sum(1 for outcome in self._outcome_history if not outcome)
