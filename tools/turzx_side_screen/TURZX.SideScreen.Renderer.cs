@@ -483,7 +483,7 @@ namespace TURZX.SideScreen
                 Text("网络延迟", 258, 726, 22, Ink);
                 bool busy = ai != null && ai.Busy;
                 Dot(32, 756, 10, Green);
-                Text(busy ? "忙碌" : "空闲", 55, 765, 26, Ink);
+                Text(ai == null ? "待更新" : busy ? "忙碌" : "空闲", 55, 765, 26, Ink);
                 string detail = ai == null ? "暂无占用数据" : ai.Speech && !busy ? "语音识别待命" :
                     ai.CpuPercent.HasValue ? "CPU " + Number(ai.CpuPercent, "0.#", "%") :
                     busy ? "正在运行" : "暂无任务";
@@ -508,15 +508,15 @@ namespace TURZX.SideScreen
             {
                 string status = FpsStatus(fps);
                 Fill(0, 847, Width, 4, Rule);
-                // The publisher already checked focus and freshness. Never add a second timer or game gate.
-                if (status == "waiting_frames" || status == "idle")
+                bool waiting = status == "waiting_frames" || status == "idle";
+                if (waiting && fps.IsForegroundGame != true)
                 {
                     IdleCards(ai, network);
                     return;
                 }
                 if (status != "active")
                 {
-                    string title = FpsStatusTitle(status);
+                    string title = waiting ? "等待游戏帧" : FpsStatusTitle(status);
                     if (status == "error" && String.IsNullOrEmpty(fps.CaptureStatus)) title = "帧数据读取失败";
                     if (status == "error" && fps.CaptureStatus == "source_unavailable") title = "显卡检测源不可用";
                     Text("--", 18, 759, 91, Muted);

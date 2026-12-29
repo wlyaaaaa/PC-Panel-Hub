@@ -147,7 +147,7 @@ public sealed class AiPendingSourceTests : IDisposable
     }
 
     [Fact]
-    public void BothLiveAndRegistryQuestionsKeepPageAndKeyWithoutReloadingSuppliedText()
+    public async Task BothLiveAndRegistryQuestionsKeepPageAndKeyWithoutReloadingSuppliedText()
     {
         Page("live", "question-1");
         Write("registry.json", JsonSerializer.Serialize(new
@@ -163,6 +163,27 @@ public sealed class AiPendingSourceTests : IDisposable
         Assert.Contains(questions, q => q.PagePath == FilePath("regular.html") && q.QuestionId == "second"
             && q.Detail == "supplied");
         Assert.Empty(log);
+        Write("regular.html", "<html></html>");
+        var regular = Assert.Single(questions, q => q.QuestionId == "second");
+        Assert.NotNull(await AiPendingSource.ResolvePendingAsync(regular, FilePath("settings.json")));
+        Write("registry.json", """{"items":[]}""");
+        Assert.Null(await AiPendingSource.ResolvePendingAsync(regular, FilePath("settings.json")));
+    }
+
+    [Fact]
+    public async Task JumpRechecksOriginalEvenBeforeNextTickWithoutRetargetingItsNumber()
+    {
+        Page("a", "first", "second");
+        var scheduler = new OverlayScheduler();
+        scheduler.UpdateQuestions(source.Read(), true, now);
+        scheduler.GetFrame(now);
+        var first = Assert.IsType<AiPendingQuestion>(scheduler.QuestionForHotkey(1));
+        var file = "a.files/answers.json";
+        Write(file, """{"report_id":"a","submitted":{"first":{"id":"reply","revision":"1"}}}""", File.GetLastWriteTimeUtc(FilePath(file)));
+        Assert.Null(await AiPendingSource.ResolvePendingAsync(first, FilePath("settings.json")));
+        scheduler.RemoveQuestion(first);
+        Assert.Single(scheduler.GetFrame(now).VisibleCards);
+        Assert.Equal("#q-second", (await AiPendingSource.ResolvePendingAsync(scheduler.QuestionForHotkey(1)!, FilePath("settings.json")))?.Fragment);
     }
 
     [Fact]

@@ -231,6 +231,15 @@ internal static class RenderPreview
                     throw new Exception("Waiting frame did not show idle cards");
                 s.Fps.Status = "idle";
                 using (var gated = SideScreenRenderer.Render(s)) SameSlot(idle, gated);
+                s.Fps.IsForegroundGame = true;
+                using (var waiting = SideScreenRenderer.Render(s))
+                {
+                    if (waiting.GetPixel(32, 756) == idle.GetPixel(32, 756))
+                        throw new Exception("Foreground game lost the FPS slot");
+                    s.Fps.Status = "waiting_frames";
+                    s.Fps.Current = 144;
+                    using (var stale = SideScreenRenderer.Render(s)) SameSlot(waiting, stale);
+                }
             }
             s.Fps = fps;
             s.AiUsage.Busy = true;
@@ -252,8 +261,17 @@ internal static class RenderPreview
         s.Network = new NetworkSnapshot();
         s.AiUsage = null;
         using (var missing = SideScreenRenderer.Render(s))
+        {
             if (missing.GetPixel(32, 756).G != 166 || missing.GetPixel(360, 800).ToArgb() != Color.White.ToArgb())
                 throw new Exception("Missing data must keep idle cards and omit the history");
+            s.AiUsage = new AiUsageSnapshot();
+            bool changed = false;
+            using (var idle = SideScreenRenderer.Render(s))
+                for (int y = 740; y < 770; ++y)
+                    for (int x = 55; x < 160; ++x)
+                        changed |= missing.GetPixel(x, y) != idle.GetPixel(x, y);
+            if (!changed) throw new Exception("Unknown usage still shows idle");
+        }
         Console.WriteLine("PASS waiting/idle, first foreground frame, zero and long FPS, missing samples");
     }
 

@@ -2,16 +2,39 @@ using HS2.CrystalOverlay.Core;
 
 namespace HS2.CrystalOverlay.Tests;
 
-public sealed class QuestionHotkeyTests
+public sealed class QuestionHotkeyTests : IDisposable
 {
     private readonly OverlayScheduler scheduler = new();
     private readonly DateTimeOffset now = DateTimeOffset.UtcNow;
-    private readonly AiPendingQuestion[] questions = Enumerable.Range(1, 6)
-        .Select(i => new AiPendingQuestion($"item-{i}", "title", "detail", false, "report.html", $"key-{i}"))
-        .ToArray();
+    private readonly DirectoryInfo folder = Directory.CreateTempSubdirectory("hs2-jump-");
+    private readonly AiPendingQuestion[] questions;
+    public QuestionHotkeyTests()
+    {
+        var page = Path.Combine(folder.FullName, "report.html");
+        File.WriteAllText(page, "<html></html>");
+        questions = Enumerable.Range(1, 6)
+            .Select(i => new AiPendingQuestion($"item-{i}", "title", "detail", false, page, $"key-{i}")).ToArray();
+    }
+    public void Dispose() => folder.Delete(true);
 
     private AiPendingQuestion? Press(HotkeyModifier modifier, int key) =>
         scheduler.QuestionForHotkey(Assert.Single(QuestionJump.Hotkeys, k => k.Modifier == modifier && k.Key == key).Number);
+
+    [Fact]
+    public void ChatsAndBrokenLinksRemainVisibleWithoutStealingNumbersOrRoutingToHiddenCards()
+    {
+        var chat = new AiPendingQuestion("chat", "chat", "detail", true);
+        var missing = questions[0] with { PagePath = Path.Combine(folder.FullName, "missing.html") };
+        scheduler.UpdateQuestions([chat, missing, questions[1], questions[2]], true, now);
+        Assert.Equal(new int?[] { null, null, 1, 2 }, scheduler.GetFrame(now).VisibleCards.Select(c => c.Request.QuestionNumber));
+        Assert.Equal(questions[1], Press(HotkeyModifier.Shift, 3));
+        Assert.Equal(questions[2], Press(HotkeyModifier.Ctrl, 2));
+        Assert.Null(Press(HotkeyModifier.Ctrl, 3));
+        Assert.Null(Assert.Single(scheduler.GetFrame(now, 1, 0).VisibleCards).Request.QuestionNumber);
+        Assert.Null(Press(HotkeyModifier.Ctrl, 1));
+        scheduler.UpdateQuestions([chat], true, now);
+        Assert.Null(Press(HotkeyModifier.Shift, 3));
+    }
 
     [Fact]
     public void CtrlTracksVisibleNumbersAcrossAutomaticAndManualPagesWhileShiftAlwaysUsesLatest()

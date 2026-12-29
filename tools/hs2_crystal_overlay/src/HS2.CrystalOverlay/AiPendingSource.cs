@@ -102,6 +102,36 @@ internal sealed class AiPendingSource(string settingsPath, Action<string> log, F
         }
     }
 
+    internal static async Task<Uri?> ResolvePendingAsync(AiPendingQuestion question, string settingsPath)
+    {
+        // Preview resolution can wait for a socket. Check the original identity
+        // afterwards, bypassing both timestamp reuse and last-good batches.
+        var target = await QuestionJump.ResolveAsync(question);
+        if (target == null || question.PagePath is not { } page) return null;
+        using var settings = Open(settingsPath);
+        IEnumerable<Entry> entries;
+        if (question.Id.StartsWith("live:", StringComparison.Ordinal))
+        {
+            var directory = Text(settings.RootElement, "reportsDirectory");
+            if (!Directory.EnumerateFiles(directory, "live-*.path").Any(binding =>
+            {
+                try { return File.ReadAllText(binding).Trim() == page; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+            })) return null;
+            var folder = Path.ChangeExtension(page, "files");
+            var answers = Path.Combine(folder, "answers.json");
+            entries = LivePage(Path.Combine(folder, "live.json"), page, Stamp(answers) == default ? null : answers);
+        }
+        else
+        {
+            entries = Choices(Text(settings.RootElement, "registry"));
+        }
+        var now = DateTimeOffset.UtcNow;
+        return entries.Any(entry => entry.Id == question.Id && entry.Key == question.QuestionId &&
+            entry.Page == page && entry.From <= now && (entry.Until == null || entry.Until > now))
+            ? target : null;
+    }
+
     private static DateTime Stamp(string file)
     {
         // Unlike File.Exists, a timestamp query distinguishes access failures from missing files.

@@ -109,8 +109,16 @@ internal sealed class OverlayController : IOverlayPublisher, IDisposable
         if (disposed || question?.PagePath == null) return;
         try
         {
-            var target = await Task.Run(() => QuestionJump.ResolveAsync(question));
-            if (disposed || target == null) return;
+            var target = await Task.Run(() => AiPendingSource.ResolvePendingAsync(question,
+                Path.Combine(AppContext.BaseDirectory, "..", "ai-pending.json")));
+            if (disposed) return;
+            if (target == null)
+            {
+                lock (sync) scheduler.RemoveQuestion(question);
+                Render();
+                return;
+            }
+            lock (sync) if (!scheduler.IsPending(question)) return;
             // Pass the entire file URI, including its fragment, to the default HTTP browser.
             var browser = new StringBuilder(1024);
             var length = (uint)browser.Capacity;

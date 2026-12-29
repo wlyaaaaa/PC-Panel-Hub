@@ -528,7 +528,7 @@ def _assemble_snapshot(
         and (not lhm_within_alert_grace or _has_stale_reading(values.get(item["component"])))
     ]
     if fps_status == "waiting_frames" and len(errors) == 1:
-        # The idle cards replace the waiting message. Diagnostics keep the missing frame.
+        # The middle strip handles waiting. Diagnostics keep the missing frame.
         snapshot["alert"].update(level="ok", message="系统正常")
     if stale_hardware and snapshot["alert"]["level"] == "ok":
         snapshot["alert"]["level"] = "warn"
@@ -2690,11 +2690,19 @@ def _align_displayed_fps(fps: dict[str, Any], app: dict[str, Any]) -> None:
         # Never label the previous window with a newly focused game's frame rate.
         app.clear()
         app.update(process_id=foreground.value or None, source="switching")
-    if same_row and fps["status"] == "active" and game_sample is not None:
+    if same_row and game_sample is not None:
         fps["is_foreground_game"] = bool(game_sample)
-    if pid and pid == foreground.value:
-        if 0 <= age <= 1:
-            fps["is_foreground_game"] = True
+    live_game = pid and pid == foreground.value
+    if live_game:
+        # The mapping identifies the game even between batches. Only the rate
+        # passed by _read_displayed_fps is fresh enough to publish.
+        fps["is_foreground_game"] = True
+    if (fps["is_foreground_game"] and (not live_game or current is None)
+            and fps["status"] in {"error", "connecting", "stale"}):
+        fps.pop("_frame_samples", None)
+        fps.update(current=None, average=None, low_1_percent=None, frame_time_ms=None)
+        return
+    if live_game:
         if not same_row or fps["status"] == "stale" or current is None:
             fps.pop("_frame_samples", None)
             fps.update(average=None, low_1_percent=None, frame_time_ms=None)
@@ -4375,6 +4383,18 @@ def _aggregate_processes_by_name(
 _PROCESS_SAMPLER = ProcessActivitySampler()
 
 
+def _asr_module(args):
+    flags = iter(args[1:])
+    for arg in flags:
+        if arg == "-m":
+            return next(flags, "").split(".")[0] == "zh_asr"
+        if not arg.startswith("-") or arg in {"-c", "--"}:
+            break
+        if arg in {"-W", "-X", "--check-hash-based-pycs"}:
+            next(flags, None)
+    return False
+
+
 def _ai_kind(name, pid):
     name = name.casefold().removesuffix(".exe")
     if name in {"codex", "claude", "antigravity", "gemini", "ollama", "llama-server", "lm studio"}:
@@ -4385,10 +4405,17 @@ def _ai_kind(name, pid):
         psutil = _optional_import("psutil")
         if psutil:
             try:
-                args = psutil.Process(pid).cmdline()
-                if "-m" in args and args[args.index("-m") + 1].split(".")[0] == "zh_asr":
+                process = psutil.Process(pid)
+                args = process.cmdline()
+                if _asr_module(args):
                     return "speech"
-            except (psutil.Error, OSError, IndexError):
+                if (len(args) >= 4 and args[-3] == "-c" and args[-1] == "--multiprocessing-fork"
+                        and args[-2].startswith("from multiprocessing.spawn import spawn_main; spawn_main(")):
+                    parent = process.parent()
+                    if (parent and parent.name().casefold().removesuffix(".exe") in {"python", "pythonw"}
+                            and _asr_module(parent.cmdline())):
+                        return "speech"
+            except (psutil.Error, OSError):
                 pass
     return None
 
@@ -4404,6 +4431,8 @@ def summarize_ai_usage(processes, engines, dedicated):
         if kind:
             selected[pid] = kind, process["cpu_percent"]
     cpu = [value for _, value in selected.values() if value is not None]
+    if selected and not cpu and not any(engines.get(pid) for pid in selected):
+        return None
     load = sum(cpu)
     gpu = max((v for pid in selected for v in engines.get(pid, {}).values()), default=0)
     memory = []

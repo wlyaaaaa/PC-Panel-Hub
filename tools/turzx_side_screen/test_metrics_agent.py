@@ -1682,6 +1682,24 @@ class MetricsAgentTests(unittest.TestCase):
                 helper.write_cache_atomic(cache, [], generated_at_unix_ms=1, ai_usage=ai)
                 self.assertIsNone(metrics_agent._read_process_snapshot().get("ai_usage"))
 
+    def test_only_spawn_workers_of_a_speech_host_count_as_speech(self):
+        from multiprocessing.spawn import get_command_line
+        host = SimpleNamespace(name=lambda: "pythonw.exe", cmdline=lambda: ["pythonw", "-m", "zh_asr.live"])
+        spawn = lambda: get_command_line(parent_pid=77, pipe_handle=14)
+        workers = {
+            1: SimpleNamespace(cmdline=spawn, parent=lambda: host),
+            2: SimpleNamespace(cmdline=spawn, parent=lambda: SimpleNamespace(
+                name=host.name, cmdline=lambda: ["python", "-m", "other"])),
+            3: SimpleNamespace(cmdline=lambda: ["python", "other.py"], parent=lambda: host),
+            4: SimpleNamespace(cmdline=spawn, parent=lambda: None),
+        }
+        processes = [dict(name="python.exe", pid=i, cpu_percent=11.2) for i in workers]
+        with patch.object(metrics_agent, "_optional_import", return_value=SimpleNamespace(Process=workers.get)):
+            usage = metrics_agent.summarize_ai_usage(processes, {}, {"pid_1_gpu": 2**30, "pid_2_gpu": 2**30})
+            self.assertEqual(dict(busy=True, speech=True, cpu_percent=11.2, vram_gb=1.0), usage)
+            self.assertFalse(metrics_agent.summarize_ai_usage(processes[1:], {}, {})["speech"])
+            self.assertIsNone(metrics_agent.summarize_ai_usage([dict(processes[0], cpu_percent=None)], {}, {}))
+
     def test_latency_history_gaps_and_never_fakes_a_zero(self):
         history = metrics_agent._PanelHistory()
         snapshot = metrics_agent.empty_snapshot()
@@ -1995,6 +2013,7 @@ class MetricsAgentTests(unittest.TestCase):
                 live.return_value = (71, rate, 0.2, 100.0, 141, 118)
                 metrics_agent._align_displayed_fps(fps, {"process_id": 71})
                 self.assertEqual(fps["status"], "waiting_frames" if rate is None else "active")
+                self.assertTrue(fps["is_foreground_game"])
                 self.assertEqual(fps["current"], rate)
                 if rate is not None:
                     self.assertEqual((fps["average"], fps["low_1_percent"]), (141, 118))
@@ -2002,6 +2021,15 @@ class MetricsAgentTests(unittest.TestCase):
                     self.assertIsNone(fps["frame_time_ms"])
                 if rate is None:
                     fps["status"] = "error"
+            live.return_value = (71, None, 1.01, 100.0, 141, 118)
+            for state in ("waiting_frames", "error"):
+                fps = dict(status=state, current=144, average=142, low_1_percent=90)
+                metrics_agent._align_displayed_fps(fps, {"process_id": 71})
+                self.assertEqual((True, state), (fps["is_foreground_game"], fps["status"]))
+                self.assertTrue(all(fps[k] is None for k in ("current", "average", "low_1_percent")))
+            live.return_value = (72, 120, 0.2, 101.0, 141, 118)
+            metrics_agent._align_displayed_fps(fps, {"process_id": 71})
+            self.assertFalse(fps["is_foreground_game"])
 
     def test_fps_snapshot_rendering_without_frames_is_waiting(self):
         timestamp = metrics_agent.dt.datetime.now(metrics_agent.dt.timezone.utc)

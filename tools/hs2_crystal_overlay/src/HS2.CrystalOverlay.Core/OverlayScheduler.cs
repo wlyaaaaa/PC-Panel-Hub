@@ -30,7 +30,8 @@ public sealed class OverlayScheduler
     private readonly List<OverlayItem> questions = [];
     private DateTimeOffset nextQuestionPage;
     private int questionOffset;
-    private IReadOnlyList<AiPendingQuestion> pending = [];
+    private int visibleQuestionCount;
+    private readonly Dictionary<string, AiPendingQuestion> jumpable = [];
     private readonly List<string> numberedQuestions = [];
     private long nextPublishSequence;
 
@@ -175,7 +176,7 @@ public sealed class OverlayScheduler
     public void UpdateQuestions(
         IReadOnlyList<AiPendingQuestion> current, bool requested, DateTimeOffset now)
     {
-        pending = current;
+        jumpable.Clear();
         UpdateVisibleTimers(now);
         RemoveExpired(now);
         if (requested && current.Count > 0) review.Clear();
@@ -185,6 +186,7 @@ public sealed class OverlayScheduler
         foreach (var question in current)
         {
             var id = "ai:" + question.Id;
+            if (CanJump(question)) jumpable.Add(id, question);
             previous.Remove(id, out var old);
             // Automatic reminders earn only time on screen. Manual lookup
             // closes after 15 seconds even when several pages are pending.
@@ -209,19 +211,44 @@ public sealed class OverlayScheduler
         }
     }
 
+    // Match QuestionJump's local-file boundary once per refresh, never per paint.
+    private static bool CanJump(AiPendingQuestion question)
+    {
+        var page = question.PagePath;
+        return !string.IsNullOrWhiteSpace(question.QuestionId) && !string.IsNullOrWhiteSpace(page)
+            && Path.IsPathFullyQualified(page) && Path.GetPathRoot(page) is { Length: <= 3 } root
+            && page.EndsWith(".html", StringComparison.OrdinalIgnoreCase)
+            && Uri.TryCreate(page, UriKind.Absolute, out var uri) && uri.IsFile && !uri.IsUnc
+            && new DriveInfo(root).DriveType != DriveType.Network && File.Exists(page);
+    }
+
     public AiPendingQuestion? QuestionForHotkey(int? number)
     {
-        if (number is null) return pending.FirstOrDefault();
+        if (number is null) return jumpable.Values.FirstOrDefault();
         if (number is < 1 or > 3) return null;
-        if (numberedQuestions.Count == 0) return pending.ElementAtOrDefault(number.Value - 1);
+        if (visibleQuestionCount == 0) return jumpable.Values.ElementAtOrDefault(number.Value - 1);
         var id = numberedQuestions.ElementAtOrDefault(number.Value - 1);
-        return pending.FirstOrDefault(q => "ai:" + q.Id == id);
+        return id == null ? null : jumpable.GetValueOrDefault(id);
+    }
+
+    public bool IsPending(AiPendingQuestion question) =>
+        jumpable.TryGetValue("ai:" + question.Id, out var current) &&
+        current.QuestionId == question.QuestionId && current.PagePath == question.PagePath;
+
+    public void RemoveQuestion(AiPendingQuestion question)
+    {
+        var id = "ai:" + question.Id;
+        if (!IsPending(question)) return;
+        jumpable.Remove(id);
+        visibleTimers.Remove(id);
+        questions.RemoveAll(item => item.Request.EventId == id);
     }
 
     private void AdvanceQuestions(DateTimeOffset now)
     {
-        if (numberedQuestions.Count > 0 && numberedQuestions.Count < questions.Count)
-            questionOffset = (questionOffset + numberedQuestions.Count) % questions.Count;
+        int step = Math.Min(3, visibleQuestionCount);
+        if (step > 0 && step < questions.Count)
+            questionOffset = (questionOffset + step) % questions.Count;
         nextQuestionPage = now + QuestionPageDuration;
     }
 
@@ -294,13 +321,16 @@ public sealed class OverlayScheduler
             maxVisibleNotifications,
             reviewingNotifications: review.Count > 0);
         numberedQuestions.Clear();
+        visibleQuestionCount = 0;
         SetVisibleTimerSelection(
             selected.Select(item => item.Request.EventId),
             now);
         var visibleCards = selected.Select(item =>
         {
             var card = ProjectVisibleExpiry(item, now);
-            if (item.Request.Kind != OverlayKind.AiPending || numberedQuestions.Count == 3) return card;
+            if (item.Request.Kind != OverlayKind.AiPending) return card;
+            visibleQuestionCount++;
+            if (numberedQuestions.Count == 3 || !jumpable.ContainsKey(item.Request.EventId)) return card;
             numberedQuestions.Add(item.Request.EventId);
             return card with { Request = item.Request with { QuestionNumber = numberedQuestions.Count } };
         }).ToArray();
