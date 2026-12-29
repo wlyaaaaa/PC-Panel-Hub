@@ -845,6 +845,45 @@ namespace TURZX.SideScreen
             return result;
         }
 
+        internal struct SendTimings
+        {
+            internal long FullMs, DiffMs, FullMaxMs, DiffMaxMs;
+            internal string FullUtc, DiffUtc;
+
+            internal void Record(string transport, bool attempted, string status, long ms, string utc)
+            {
+                if (!attempted || status != "ok") return;
+                if (transport == "full_200")
+                {
+                    FullMs = ms;
+                    FullMaxMs = Math.Max(FullMaxMs, ms);
+                    FullUtc = utc;
+                }
+                else if (transport == "diff_204")
+                {
+                    DiffMs = ms;
+                    DiffMaxMs = Math.Max(DiffMaxMs, ms);
+                    DiffUtc = utc;
+                }
+            }
+
+            internal void AppendTo(StringBuilder json)
+            {
+                if (FullUtc != null)
+                {
+                    AppendJsonProperty(json, "full_send_ms", FullMs, true);
+                    AppendJsonProperty(json, "full_max_send_ms", FullMaxMs, true);
+                    AppendJsonProperty(json, "full_send_utc", FullUtc, true);
+                }
+                if (DiffUtc != null)
+                {
+                    AppendJsonProperty(json, "diff_send_ms", DiffMs, true);
+                    AppendJsonProperty(json, "diff_max_send_ms", DiffMaxMs, true);
+                    AppendJsonProperty(json, "diff_send_utc", DiffUtc, true);
+                }
+            }
+        }
+
         private static void QueueHeartbeat(
             FrameOutput output,
             StreamOptions options,
@@ -872,6 +911,9 @@ namespace TURZX.SideScreen
             }
 
             DateTime utc = DateTime.UtcNow;
+            // Record before coalescing asynchronous writes. Capture this frame's values by copy.
+            output.Timings.Record(frameTransport, sendAttempted, frameStatus, sendMs, utc.ToString("o"));
+            SendTimings timings = output.Timings;
             output.Heartbeat(delegate
             {
                 StringBuilder json = new StringBuilder();
@@ -896,6 +938,7 @@ namespace TURZX.SideScreen
                 AppendJsonProperty(json, "render_ms", renderMs, true);
                 AppendJsonProperty(json, "send_attempted", sendAttempted, true);
                 AppendJsonProperty(json, "send_ms", sendMs, true);
+                timings.AppendTo(json);
                 AppendJsonProperty(json, "elapsed_ms", elapsedMs, true);
                 AppendJsonProperty(json, "sleep_ms", sleepMs, false);
                 json.AppendLine("}");
@@ -1080,6 +1123,7 @@ namespace TURZX.SideScreen
 
         private sealed class FrameOutput : IDisposable
         {
+            internal SendTimings Timings;
             private readonly BlockingCollection<Action> logs = new BlockingCollection<Action>(128);
             private readonly TextWriter stdout = Console.Out;
             private readonly TextWriter stderr = Console.Error;

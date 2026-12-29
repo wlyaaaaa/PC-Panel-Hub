@@ -377,6 +377,7 @@ def empty_snapshot() -> dict[str, Any]:
             "source": "stdlib",
         },
         "top_processes": [],
+        "ai_usage": None,
         "health": {
             "status": "ok",
             "detail": None,
@@ -417,7 +418,7 @@ def _snapshot_collectors(nonblocking_gpu: bool) -> dict[str, Callable[[], Any]]:
         "disks": enumerate_disks,
         "physical_disks": lambda: read_physical_disks(include_sensors=False),
         "network": read_network_snapshot,
-        "top_processes": read_top_processes,
+        "_apps": _read_process_snapshot,
     }
 
 
@@ -450,6 +451,7 @@ def _assemble_snapshot(
     snapshot = empty_snapshot()
     # Sensor overlays update only the outer metric dictionaries, owned by this snapshot.
     snapshot.update({key: dict(value) if isinstance(value, dict) else value for key, value in values.items()})
+    snapshot.update(snapshot.pop("_apps", {}))
     screen = _load_config().get("screen")
     if isinstance(screen, dict) and str(screen.get("palette")).upper() == "A":
         snapshot["palette"] = "A"
@@ -523,7 +525,7 @@ def _assemble_snapshot(
         and (not lhm_within_alert_grace or _has_stale_reading(values.get(item["component"])))
     ]
     if fps_status == "waiting_frames" and len(errors) == 1:
-        # The FPS card and diagnostics still report the missing foreground frame.
+        # The idle cards replace the waiting message. Diagnostics keep the missing frame.
         snapshot["alert"].update(level="ok", message="系统正常")
     if stale_hardware and snapshot["alert"]["level"] == "ok":
         snapshot["alert"]["level"] = "warn"
@@ -575,6 +577,10 @@ class _PanelHistory(threading.local):
             self.rows.pop()
         current, active = {}, {}
         self.rows.append(current)
+        network = snapshot["network"]
+        if network.get("latency_status") == "live":
+            current["ping"] = network.get("ping_ms")
+        network["ping_history_ms"] = [row.get("ping") for row in self.rows]
         cpu, gpu, memory = snapshot["cpu"], snapshot["gpu"], snapshot["memory"]
         cpu["physical_count"] = self.cores
         alert = snapshot["alert"]
@@ -4315,30 +4321,71 @@ def _aggregate_processes_by_name(
 _PROCESS_SAMPLER = ProcessActivitySampler()
 
 
+def _ai_kind(name, pid):
+    name = name.casefold().removesuffix(".exe")
+    if name in {"codex", "claude", "antigravity", "gemini", "ollama", "llama-server", "lm studio"}:
+        return "agent"
+    if name in {"whisper", "whisper-server", "whisper-cli"}:
+        return "speech"
+    if name in {"python", "pythonw"}:
+        psutil = _optional_import("psutil")
+        if psutil:
+            try:
+                args = psutil.Process(pid).cmdline()
+                if "-m" in args and args[args.index("-m") + 1].split(".")[0] == "zh_asr":
+                    return "speech"
+            except (psutil.Error, OSError, IndexError):
+                pass
+    return None
+
+
+def summarize_ai_usage(processes, engines, dedicated):
+    """Reuse the unranked PDH sample. Never substitute working set or whole-GPU memory."""
+    if not processes:
+        return None
+    selected = {}
+    for process in processes:
+        pid = process["pid"]
+        kind = _ai_kind(process["name"], pid)
+        if kind:
+            selected[pid] = kind, process["cpu_percent"]
+    cpu = [value for _, value in selected.values() if value is not None]
+    load = sum(cpu)
+    gpu = max((v for pid in selected for v in engines.get(pid, {}).values()), default=0)
+    memory = []
+    for instance, value in dedicated.items():
+        match = re.match(r"pid_(\d+)_", instance)
+        if match and int(match[1]) in selected and value is not None:
+            memory.append(value)
+    return {"busy": load >= 1 or gpu >= 3, "speech": any(k == "speech" for k, _ in selected.values()),
+            "cpu_percent": round(min(load, 100), 1) if cpu else None,
+            "vram_gb": round(sum(memory) / 1024**3, 1) if memory else None}
+
+
 def read_top_processes(limit: int = 5) -> list[dict[str, Any]]:
-    return _read_top_processes_helper_cache(min(3, limit))
+    return _read_process_snapshot().get("top_processes", [])[:limit]
 
 
-def _read_top_processes_helper_cache(limit: int = 5) -> list[dict[str, Any]]:
+def _read_process_snapshot() -> dict[str, Any]:
     try:
         with open(TOP_PROCESSES_CACHE_PATH, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
     except (OSError, json.JSONDecodeError):
-        return []
+        return {}
 
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
-        return []
+        return {}
 
     generated_at = _parse_float(payload.get("generated_at_unix_ms"))
     if generated_at is None:
-        return []
+        return {}
     age_seconds = (time.time() * 1000 - generated_at) / 1000.0
     if age_seconds < 0 or age_seconds > TOP_PROCESSES_HELPER_MAX_AGE_SECONDS:
-        return []
+        return {}
 
     processes = payload.get("processes")
     if not isinstance(processes, list):
-        return []
+        return {}
 
     normalized: list[dict[str, Any]] = []
     for process in processes:
@@ -4363,7 +4410,13 @@ def _read_top_processes_helper_cache(limit: int = 5) -> list[dict[str, Any]]:
             }
         )
 
-    return normalized[:limit]
+    usage = payload.get("ai_usage")
+    ai = None
+    if isinstance(usage, dict) and isinstance(usage.get("busy"), bool):
+        ai = {"busy": usage["busy"], "speech": usage.get("speech") is True,
+              "cpu_percent": _round_float_or_none(usage.get("cpu_percent")),
+              "vram_gb": _round_float_or_none(usage.get("vram_gb"))}
+    return {"top_processes": normalized[:3], "ai_usage": ai}
 
 
 def _start_top_processes_refresh_locked(limit: int) -> None:

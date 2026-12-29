@@ -27,8 +27,9 @@ PC Panel Hub is intentionally split into small local processes:
      when available. If that counter is unavailable, it falls back to Win32
      `GetSystemTimes` busy time and then `psutil`.
    - Adds `trust` scoring to every snapshot.
-   - FPS `waiting_frames` means no fresh matching foreground frame. Keep the
-     missing reading visible in the panel, trust log and live summary. GPU
+   - FPS `waiting_frames` means no fresh matching foreground frame. The idle
+     cards replace the waiting text. The trust log and live summary keep
+     reporting the missing foreground frame. GPU
      activity alone does not identify a game or prove the collector failed.
      Read errors, unavailable GPU telemetry and stale samples remain distinct.
      The FPS worker reuses one read connection, discards it on errors and
@@ -61,12 +62,31 @@ PC Panel Hub is intentionally split into small local processes:
    - Writes the top three applications by `(CPU% + GPU%) / 2` to
      `out\top-processes.json`. Memory is displayed separately and does not
      affect ranking. Missing counters are not treated as measured zeroes.
+   - Before ranking, the same helper passes the complete process sample to
+     the metrics agent's AI summary. It recognizes named desktop agents,
+     local inference servers and speech workers. A Python process counts
+     only when it runs the speech module. No arguments are published.
+     The summary uses total CPU share and, when available, the sum of
+     dedicated GPU memory counters for matching PIDs. It never substitutes
+     system RAM or the whole card's memory. The optional counter shares
+     the existing query and the summary travels in the same expiring file.
+     The busy label indicates local activity (at least 1% CPU or 3% on
+     a GPU engine). It does not measure remote job progress.
 
 4. `TURZX.SideScreen.Stream.exe`
    - Polls metrics in the background with a wall-clock deadline covering headers and
      the complete body. Rendering takes the latest snapshot immediately, showing cached
      values on a failed poll or an unavailable state before the first snapshot.
    - Renders 480x1920 bitmaps with `System.Drawing`.
+   - Only `idle` and `waiting_frames` use the middle strip for AI and latency.
+     The next active sample draws the original FPS strip immediately,
+     including confirmed zeroes and applications without a game flag. No
+     independent age check, polling, debounce or transition runs here.
+     Connection, stale, disabled and error messages retain their own display.
+     The green chart uses the last 60 seconds of published ping readings,
+     with gaps for missed and stale samples. A failed reply leaves a dash.
+     Reported loss takes precedence over the stability label, which needs
+     zero loss and mean adjacent-reply jitter of at most 5 ms.
    - The double dials show load and temperature with 60-second histories.
      Each physical disk has its own activity history. Frame time shows the
      per-second peak of the matching recorded samples, with the highest
@@ -149,6 +169,10 @@ their timestamps are null.
   its duration, the configured recovery interval, and the latest full-frame number. The
   watchdog checks that frame progress continues and that baselines arrive on schedule.
   Slow sends and periods are diagnostic while frame progress continues.
+  Each writer also keeps the latest and maximum successful send duration
+  separately for command 200 and command 204, before asynchronous heartbeat
+  coalescing. The initial double baseline counts as one timed full send.
+  A failed write retains its frame timing and does not replace either success.
 - The header clock is rendered from local Beijing time in the C# renderer, not from the metrics snapshot cache.
 - A successful host write is not a device ACK. Physical 1Hz/freeze acceptance remains a
   visual hardware check until the vendor exposes a trustworthy panel-status response; the

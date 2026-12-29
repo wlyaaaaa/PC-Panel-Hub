@@ -3,6 +3,17 @@ from pathlib import Path
 import unittest
 from panel_live import project_live, write_json
 class ProjectionTests(unittest.TestCase):
+    def test_full_and_diff_send_times_survive_the_next_heartbeat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            row = dict(utc="2026-11-16T02:00:03Z", send_attempted=True, frame_transport="diff_204",
+                       send_ms=32, full_send_ms=2310, diff_send_ms=32, diff_max_send_ms=975, full_max_send_ms=4521,
+                       full_send_utc="2026-11-16T02:00:00Z", diff_send_utc="2026-11-16T02:00:03Z")
+            write_json(output / "stream/stream-heartbeat-b.json", row)
+            timing = project_live({}, output)["frame_timing"]
+            for key in row.keys() - {"utc", "send_attempted"}:
+                self.assertEqual(timing[key], row[key])
+
     def test_no_dry_run_frames_or_mixed_window_totals(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)

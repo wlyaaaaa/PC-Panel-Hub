@@ -42,6 +42,24 @@ public static class TestStreamCadenceProgram
 
     private static void Run()
     {
+        var timing = new SideScreenStreamApp.SendTimings();
+        timing.Record("full_200", false, "ok", 0, "dry-run");
+        Equal("no dry-run timing", null, timing.FullUtc);
+        timing.Record("full_200", true, "ok", 4400, "first");
+        timing.Record("diff_204", true, "ok", 935, "slow");
+        timing.Record("diff_204", true, "ok", 35, "last");
+        timing.Record("full_200", true, "ok", 2210, "periodic");
+        timing.Record("diff_204", true, "fatal", 9999, "failed");
+        Equal("full last", 2210L, timing.FullMs);
+        Equal("full peak", 4400L, timing.FullMaxMs);
+        Equal("diff last", 35L, timing.DiffMs);
+        Equal("diff peak", 935L, timing.DiffMaxMs);
+        Equal("diff observed", "last", timing.DiffUtc);
+        var row = new StringBuilder();
+        timing.AppendTo(row);
+        if (!row.ToString().Contains("\"diff_max_send_ms\": 935") ||
+            !row.ToString().Contains("\"full_send_ms\": 2210")) throw new Exception("Missing split timing");
+        Console.WriteLine("PASS full_200 / diff_204 latest and peak host writes");
         Equal("sleep keeps one-second start cadence", 980, SideScreenStreamApp.ComputeSleepMillisecondsForTest(1000, 1000, 1020, 1000));
         Equal("sleep clamps overruns", 0, SideScreenStreamApp.ComputeSleepMillisecondsForTest(1000, 1000, 2050, 1000));
         Equal("zero interval does not sleep", 0, SideScreenStreamApp.ComputeSleepMillisecondsForTest(1000, 0, 1001, 1000));

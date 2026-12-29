@@ -18,6 +18,9 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Reflection;
+using System.IO;
+using System.Runtime.Serialization.Json;
+using System.Text;
 using TURZX.SideScreen;
 
 internal static class RenderPreview
@@ -31,6 +34,7 @@ internal static class RenderPreview
         }
 
         Snapshot snapshot = BuildSnapshot();
+        VerifySlot(Path.GetDirectoryName(args[0]));
         using (Bitmap bitmap = SideScreenRenderer.Render(snapshot))
         {
             if (bitmap.Width != 480 || bitmap.Height != 1920)
@@ -191,6 +195,68 @@ internal static class RenderPreview
         return 0;
     }
 
+    private static void SameSlot(Bitmap first, Bitmap second)
+    {
+        for (int y = 685; y < 851; ++y)
+            for (int x = 0; x < 480; ++x)
+                if (first.GetPixel(x, y) != second.GetPixel(x, y))
+                    throw new Exception("Unexpected slot change at " + x + "," + y);
+    }
+
+    private static void VerifySlot(string output)
+    {
+        var s = BuildSnapshot();
+        var fps = s.Fps;
+        var json = @"{""ai_usage"":{""busy"":false,""speech"":true,""vram_gb"":3.8},
+                      ""network"":{""latency_status"":""live"",""ping_ms"":20,""packet_loss_percent"":0,
+                      ""jitter_ms"":1,""ping_history_ms"":[19,20,21,20,19,20,19,18,19,20,20,21,20,19,20,
+                      19,18,20,21,20,19,20,20,19,20,21,20,19,20,20,21,20,20,19,20,21,20,19,19,20,21,
+                      20,19,20,21,22,22,21,20,19,20,21,20,19,20,20,19,20,21,20]}}";
+        Snapshot data;
+        using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
+            data = (Snapshot)new DataContractJsonSerializer(typeof(Snapshot)).ReadObject(stream);
+        using (var game = SideScreenRenderer.Render(s))
+        {
+            game.Save(Path.Combine(output, "slot-game.png"), ImageFormat.Png);
+            s.Fps = new FpsSnapshot { Status = "waiting_frames" };
+            s.AiUsage = data.AiUsage;
+            s.ForegroundApp.Name = "editor.exe";
+            s.Network.PingHistoryMs = data.Network.PingHistoryMs;
+            s.Network.PingMs = data.Network.PingMs;
+            s.Network.LatencyStatus = data.Network.LatencyStatus;
+            using (var idle = SideScreenRenderer.Render(s))
+            {
+                idle.Save(Path.Combine(output, "slot-idle.png"), ImageFormat.Png);
+                if (idle.GetPixel(32, 756).ToArgb() != Color.FromArgb(0, 166, 80).ToArgb())
+                    throw new Exception("Waiting frame did not show idle cards");
+                s.Fps.Status = "idle";
+                using (var gated = SideScreenRenderer.Render(s)) SameSlot(idle, gated);
+            }
+            s.Fps = fps;
+            s.AiUsage.Busy = true;
+            using (var resumed = SideScreenRenderer.Render(s)) SameSlot(game, resumed);
+        }
+        foreach (double rate in new double[] { 0, 144, 1200 })
+        {
+            s.Fps = new FpsSnapshot { Current = rate, Status = "active", FrameOrigin = "前台画面" };
+            using (var frame = SideScreenRenderer.Render(s))
+            {
+                int averageLabel = 0;
+                for (int y = 700; y < 725; ++y)
+                    for (int x = 220; x < 250; ++x)
+                        if (frame.GetPixel(x, y).R < 100) ++averageLabel;
+                if (averageLabel < 20) throw new Exception("Missing FPS column for " + rate);
+            }
+        }
+        s.Fps = new FpsSnapshot { Status = "waiting_frames" };
+        s.Network = new NetworkSnapshot();
+        s.AiUsage = null;
+        using (var missing = SideScreenRenderer.Render(s))
+            if (missing.GetPixel(32, 756).G != 166 || missing.GetPixel(360, 800).ToArgb() != Color.White.ToArgb())
+                throw new Exception("Missing data must keep idle cards and omit the history");
+        Console.WriteLine("PASS waiting/idle, first foreground frame, zero and long FPS, missing samples");
+    }
+
     private static Snapshot BuildSnapshot()
     {
         Snapshot snapshot = new Snapshot();
@@ -246,7 +312,12 @@ internal static class RenderPreview
         snapshot.Fps = new FpsSnapshot
         {
             Current = 144,
-            FrameOrigin = "后台壁纸",
+            FrameOrigin = "前台画面",
+            IsForegroundGame = true,
+            MaxFrameTimeMs = 12.4,
+            FrameTimeHistoryMs = new double?[] {
+                7,7,8,7,6,7,8,7,8,7,6,7,7,8,7,8,7,8,9,7,7,8,9,8,8,7,6,7,7,8,
+                9,10,8,7,8,9,8,7,7,6,7,7,8,7,12.4,8,7,7,9,8,7,8,7,9,7,8,7,6,7,6.9 },
             Average = 141,
             Low1Percent = 118,
             FrameTimeMs = 6.9,
@@ -270,8 +341,8 @@ internal static class RenderPreview
         {
             DownloadBytesPerSecond = 10 * 1024,
             UploadBytesPerSecond = 22 * 1024,
-            PingMs = 18,
-            JitterMs = 2,
+            PingMs = 20,
+            JitterMs = 1,
             PacketLossPercent = 0,
             DpcPercent = 0.2
         };

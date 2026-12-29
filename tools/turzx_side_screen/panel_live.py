@@ -65,7 +65,9 @@ def project_live(snapshot, output):
             "stream_at": heartbeat.get("utc"), "stream_started_at": heartbeat.get("started_utc") if sending else None,
             "guard_at": guard.get("ObservedAtUtc"), "preview_at": preview_at,
             "scope": "",
-            "frame_timing": {key: heartbeat.get(key) for key in ("fetch_ms", "render_ms", "send_ms", "elapsed_ms", "sleep_ms", "period_ms")},
+            "frame_timing": {key: heartbeat.get(key) for key in (
+                "fetch_ms", "render_ms", "send_ms", "elapsed_ms", "sleep_ms", "period_ms", "frame_transport",
+                "full_send_ms", "full_max_send_ms", "full_send_utc", "diff_send_ms", "diff_max_send_ms", "diff_send_utc")},
             "metrics": metrics, "artifacts": [{"at": preview_at, "kind": "image", "title": "机箱屏此刻的画面", "status": "completed", "public": "owner", "open": {"source": "panel.preview"}}] if preview_at else []}
 
 

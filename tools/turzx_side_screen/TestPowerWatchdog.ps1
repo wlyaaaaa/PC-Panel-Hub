@@ -2454,9 +2454,6 @@ foreach ($pattern in @(
         throw "Watchdog missing expected pattern: $pattern"
     }
 }
-if ($watchdogText -match 'watchdog paused') {
-    throw "Repeated stream failures must enter a bounded retry circuit instead of permanently pausing the watchdog."
-}
 if ($watchdogText -match [regex]::Escape('/restart-device "USB\ROOT')) {
     throw "TURZX serial recovery must never restart a USB root hub."
 }

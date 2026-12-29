@@ -39,6 +39,7 @@ class _AppCounters(metrics_agent.WindowsPdhPercentSampler):
 
     def sample(self, limit):
         # One English-path query covers all PIDs over the same 3-second interval.
+        self.ai_usage = None
         if not self._initialized:
             if not self._initialize_windows_counter():
                 return []
@@ -48,6 +49,10 @@ class _AppCounters(metrics_agent.WindowsPdhPercentSampler):
                 if self._pdh.PdhAddEnglishCounterW(self._query, path, 0, ctypes.byref(counter)):
                     self.close()
                     return []
+            self._vram = ctypes.c_void_p()
+            if self._pdh.PdhAddEnglishCounterW(self._query, r"\GPU Process Memory(*)\Dedicated Usage",
+                                               0, ctypes.byref(self._vram)):
+                self._vram = None
             if self._pdh.PdhCollectQueryData(self._query):
                 self.close()
             return []
@@ -76,6 +81,8 @@ class _AppCounters(metrics_agent.WindowsPdhPercentSampler):
                               "cpu_percent": cpu / logical if cpu is not None else None,
                               "memory_mb": memory / (1024 * 1024) if memory is not None else None})
         apps = metrics_agent._aggregate_processes_by_name(processes, engines)
+        dedicated = self._values(self._vram) if self._vram else {}
+        self.ai_usage = metrics_agent.summarize_ai_usage(processes, engines, dedicated)
         ranked = [app for app in apps if app["cpu_percent"] is not None and app["gpu_percent"] is not None]
         ranked.sort(key=lambda app: (app["cpu_percent"] + app["gpu_percent"]) / 2, reverse=True)
         for app in ranked[:limit]:
@@ -106,6 +113,7 @@ def write_cache_atomic(
     cache_path: str | os.PathLike[str],
     processes: list[dict[str, Any]],
     generated_at_unix_ms: int | None = None,
+    *, ai_usage: dict[str, Any] | None = None,
 ) -> None:
     target = Path(cache_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -113,6 +121,7 @@ def write_cache_atomic(
         "schema_version": SCHEMA_VERSION,
         "generated_at_unix_ms": int(generated_at_unix_ms if generated_at_unix_ms is not None else time.time() * 1000),
         "processes": processes,
+        "ai_usage": ai_usage,
     }
     temp = target.with_name(target.name + ".tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
@@ -128,7 +137,7 @@ def run_loop(cache_path: Path, interval_seconds: float, limit: int) -> None:
     while True:
         started = time.monotonic()
         try:
-            write_cache_atomic(cache_path, collect_top_processes(limit))
+            write_cache_atomic(cache_path, collect_top_processes(limit), ai_usage=_PROCESS_SAMPLER.ai_usage)
         except Exception:
             # Keep the side screen alive; the main agent will use the previous cache.
             pass
@@ -147,7 +156,7 @@ def main() -> int:
     if args.once:
         collect_top_processes(args.limit)
         time.sleep(args.interval_seconds)
-        write_cache_atomic(cache_path, collect_top_processes(args.limit))
+        write_cache_atomic(cache_path, collect_top_processes(args.limit), ai_usage=_PROCESS_SAMPLER.ai_usage)
         return 0
 
     run_loop(cache_path, args.interval_seconds, args.limit)

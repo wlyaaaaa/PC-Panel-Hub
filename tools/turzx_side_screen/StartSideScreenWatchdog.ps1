@@ -125,6 +125,7 @@ $script:wallpaperDisplayLastStatus = $null
 $script:turzxStackChild = $null
 $script:turzxStackStartedUtc = [DateTime]::MinValue
 $script:turzxForceRestart = $false
+$script:turzxCircuit = $null
 $script:turzxBrightnessConsecutiveFailures = 0
 $script:turzxSerialRecoveryLastAttemptUtc = [DateTime]::MinValue
 $script:startupWindowGuardProcess = $null
@@ -754,14 +755,18 @@ function Invoke-TurzxFailureCircuitBreaker {
                 [bool]$serialRecovery.Recovered,
                 [string]$serialRecovery.Reason,
                 $cooldownSeconds)
-        Start-Sleep -Seconds $cooldownSeconds
+        # Return to the normal power, repair and connection poll while the retry is pending.
+        $script:turzxCircuit = @{
+            Deadline = (Get-TurzxMonotonicMilliseconds) + 1000L * $cooldownSeconds
+            Reason = $Reason
+            StopProven = $stopProven
+        }
     }
     finally {
-        Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue
+        if (-not $script:turzxCircuit) {
+            Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue
+        }
     }
-    Write-WatchdogLog ("failure circuit closed reason={0}; retrying stack" -f $Reason)
-    return Invoke-TurzxStackRestartAttempt -Reason ("failure-circuit/{0}" -f $Reason) `
-        -StopProven:$stopProven -CheckFrameProgress:(-not $stopProven)
 }
 
 function Set-TurzxPanelBrightness {
@@ -1888,7 +1893,10 @@ function Invoke-TurzxMetricsRecovery {
     $nowUtc = [DateTime]::UtcNow
     $elapsed = ($nowUtc - $script:metricsLastAttemptUtc).TotalSeconds
     $worker = $script:metricsRecoveryProcess
-    if (-not $Probe) { $script:metricsHealthUnavailable = $null }
+    if (-not $Probe) {
+        $script:metricsHealthUnavailable = $null
+        $script:metricsNextProbeMs = 0L
+    }
     try {
         if ($null -ne $worker) {
             if ($worker.HasExited) {
@@ -1896,6 +1904,12 @@ function Invoke-TurzxMetricsRecovery {
                 $exitCode = $worker.ExitCode
                 Stop-TurzxMetricsRecovery
                 $status = if ($exitCode -eq 0) { (Get-Content -LiteralPath $metricsRecoveryLogPath -Raw).Trim() } else { "worker exitCode=$exitCode" }
+                if ($status -in @('blocked maintenance-in-progress', 'skipped watchdog paused')) {
+                    # Maintenance did not finish. Recheck health and ownership on the next poll.
+                    $script:metricsLastAttemptUtc = [DateTime]::MinValue
+                    $script:metricsNextProbeMs = 0L
+                }
+                else { $script:metricsLastProcessId = 0 }
                 Write-WatchdogLog ("metrics recovery {0}; stream remains running" -f $status)
             }
             elseif ($elapsed -ge 120) {
@@ -1940,7 +1954,6 @@ function Invoke-TurzxMetricsRecovery {
             '-MetricsRecoveryObservedUtcTicks', [string]$observedTicks)
         $script:metricsRecoveryProcess = Start-HiddenProcess -FilePath 'powershell.exe' `
             -ArgumentList $arguments -RedirectStandardOutput $metricsRecoveryLogPath
-        $script:metricsLastProcessId = 0
     }
     catch {
         Write-WatchdogLog ("metrics recovery deferred; stream remains running: {0}" -f $_.Exception.Message)
@@ -2099,6 +2112,7 @@ function Get-StreamHeartbeatHealth {
                 }
             }
             $sendLimitMs = $HeartbeatMaxSendMs
+            $frameTransport = 'full_200'
             if ($HybridRefresh) {
                 $frameTransport = [string]$heartbeat.frame_transport
                 if ($frameTransport -ne "diff_204" -and $frameTransport -ne "full_200") {
@@ -2159,7 +2173,7 @@ function Get-StreamHeartbeatHealth {
                 $timingWarning = "frame-overrun elapsedMs=$elapsedMs/$HeartbeatMaxElapsedMs periodMs=$periodMs/$HeartbeatMaxPeriodMs"
             }
             if ($timingWarning -and $advanced) {
-                Write-WatchdogLog "heartbeat progress resumed frame=$($heartbeat.frame) timing=$timingWarning; restart suppressed"
+                Write-WatchdogLog "heartbeat progress resumed frame=$($heartbeat.frame) transport=$frameTransport timing=$timingWarning; restart suppressed"
             }
             return [pscustomobject]@{
                 Healthy = $true
@@ -2383,6 +2397,7 @@ try {
                         $script:hs2LastResumeHandledUtc = $resumeNowUtc
                         $turzxSuspended = $false
                         $script:turzxForceRestart = $true
+                        $script:turzxCircuit = $null
                         $consecutiveFailures = 0
                         Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue
                         try {
@@ -2416,6 +2431,10 @@ try {
         if ($null -ne $claimedRestartRequest) {
             Write-WatchdogLog "restart request detected; recycling stack through active watchdog"
             try {
+                if ($script:turzxCircuit) {
+                    $script:turzxCircuit = $null
+                    Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue
+                }
                 $script:turzxForceRestart = $true
                 $consecutiveFailures = 0
                 $heartbeatFailures = 0
@@ -2443,6 +2462,22 @@ try {
         Invoke-HS2ExclusiveWindowProtection
         Invoke-VddWindowReturnProtection
         Invoke-WallpaperEngineDisplayRecovery
+
+        if ($script:turzxCircuit) {
+            $pending = $script:turzxCircuit
+            $connection = Update-TurzxPanelConnection -CheckArrival
+            if ($connection -ne 'Reconnected' -and (Get-TurzxMonotonicMilliseconds) -lt $pending.Deadline -and
+                (Test-Path -LiteralPath $pausedPath)) { continue }
+            $script:turzxCircuit = $null
+            Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue
+            $consecutiveFailures = $heartbeatFailures = $snapshotStaleHeartbeats = 0
+            if ($connection -eq 'Waiting') { continue }
+            Write-WatchdogLog "failure circuit closed connection=$connection; retrying stack"
+            $attempt = Invoke-TurzxStackRestartAttempt -Reason ("failure-circuit/{0}" -f $pending.Reason) `
+                -StopProven:$pending.StopProven -CheckFrameProgress:(-not $pending.StopProven)
+            if ($null -ne $attempt) { $child = Set-TurzxChildHeartbeatStartupWindow -Child $attempt.Child }
+            continue
+        }
 
         $heartbeatHealth = Get-TurzxWatchdogHeartbeat
         if (-not $heartbeatHealth.Healthy -or $script:turzxWaitingForPanel) {
@@ -2482,8 +2517,9 @@ try {
             $reason = if ($childExited) { 'child-exit' } else { 'child-unavailable' }
             Write-WatchdogLog ("stack {0}; consecutiveFailures={1}" -f $reason, $consecutiveFailures)
             if ($consecutiveFailures -ge $MaxConsecutiveFailures) {
-                $childAttempt = Invoke-TurzxFailureCircuitBreaker -Reason $reason
+                Invoke-TurzxFailureCircuitBreaker -Reason $reason
                 $consecutiveFailures = 0
+                continue
             }
             else {
                 $childAttempt = Invoke-TurzxStackRestartAttempt -Reason $reason -DelaySeconds 3 -CheckFrameProgress
@@ -2532,12 +2568,7 @@ try {
                     $consecutiveFailures++
                     Write-WatchdogLog (
                         "startup heartbeat deadline reached reason=missing; converging through failure circuit before another stack start")
-                    $heartbeatAttempt = Invoke-TurzxFailureCircuitBreaker -Reason "heartbeat-missing-startup"
-                    if ($null -eq $heartbeatAttempt) { continue }
-                    $child = Set-TurzxChildHeartbeatStartupWindow -Child $heartbeatAttempt.Child
-                    $consecutiveFailures = 0
-                    $heartbeatFailures = 0
-                    $snapshotStaleHeartbeats = 0
+                    Invoke-TurzxFailureCircuitBreaker -Reason "heartbeat-missing-startup"
                     continue
                 }
                 $heartbeatFailures++
@@ -2545,12 +2576,7 @@ try {
                 if ($heartbeatFailures -ge $MaxConsecutiveHeartbeatFailures) {
                     $consecutiveFailures++
                     if ($consecutiveFailures -ge $MaxConsecutiveFailures) {
-                        $heartbeatAttempt = Invoke-TurzxFailureCircuitBreaker -Reason 'heartbeat-stalls'
-                        if ($null -eq $heartbeatAttempt) { continue }
-                        $child = Set-TurzxChildHeartbeatStartupWindow -Child $heartbeatAttempt.Child
-                        $consecutiveFailures = 0
-                        $heartbeatFailures = 0
-                        $snapshotStaleHeartbeats = 0
+                        Invoke-TurzxFailureCircuitBreaker -Reason 'heartbeat-stalls'
                         continue
                     }
                     $heartbeatAttempt = Invoke-TurzxStackRestartAttempt -Reason 'heartbeat-unhealthy' -DelaySeconds 3 -CheckFrameProgress
@@ -2564,6 +2590,7 @@ try {
     }
 }
 finally {
+    if ($script:turzxCircuit) { Remove-Item -LiteralPath $pausedPath -Force -ErrorAction SilentlyContinue }
     Stop-HS2StartupWindowGuard
     Stop-WatchdogParentLivenessGuard
     if ($sleepReceiver) { $sleepReceiver.Stop() }

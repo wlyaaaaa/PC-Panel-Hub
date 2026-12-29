@@ -265,6 +265,16 @@ from the device arrival time after a serial fault. Suspend, boot and shutdown
 resolve the device again before writing. The machine policy's legacy `-Port`
 argument is a hint unless the installer also supplied `-PinPort`.
 
+After repeated writer failures the normal watchdog poll (one second in
+the hybrid launcher, two by script default) continues during the 30-second
+cooldown. A cleared pause marker,
+a repair request or a newly verified arrival allows an early retry. An
+unchanged endpoint still observes the deadline. A missing or ambiguous
+endpoint stays in the existing wait path. The serial restart rate limit and
+stop checks still apply. A collector worker blocked by maintenance or
+skipped during a pause gets another health check on the next eligible
+poll. Actual collector operations retain their normal cooldown.
+
 If Windows reports a driver error after moving USB sockets, compare the
 driver with the working instance of the panel. A conflicting driver can
 claim the same USB identity without exposing a usable serial port. Fix the

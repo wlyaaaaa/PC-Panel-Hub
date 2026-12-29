@@ -25,6 +25,7 @@ $Port = 'COM241'
 $instanceId = 'USB\VID_0525&PID_A4A7\TEST-ONLY'
 function Write-WatchdogLog { param($Message) }
 $script:turzxWaitingForPanel = $false
+$script:turzxCircuit = $null
 $script:turzxPinnedPort = ''
 $script:turzxEndpointId = $instanceId
 function Get-TurzxNativeSerialEndpoint { param($Port) [pscustomobject]@{ Port = $script:Port; InstanceId = $instanceId } }
@@ -106,7 +107,23 @@ try {
     Set-Content $stackStdoutPath ('stage=stream-execute-start pid=8123 utc={0:o}' -f $script:turzxStackStartedUtc.AddSeconds(299))
     $script:testClockMs += (300L - 153L) * 1000
     do { . $poll } while ($false)
-    if (($actions -join ', ') -ne 'stop-stack, launch-stack') { throw 'A stalled startup must hit the hard deadline with one proved stop.' }
+    if (($actions -join ', ') -ne 'stop-stack' -or -not (Test-Path $pausedPath)) { throw 'Expected one proved stop and nonblocking cooldown.' }
+    $script:testClockMs += 2000
+    do { . $poll } while ($false)
+    if ($actions.Count -ne 1) { throw 'An unchanged endpoint must respect cooldown.' }
+    Remove-Item -LiteralPath $pausedPath
+    do { . $poll } while ($false)
+    if (($actions -join ', ') -ne 'stop-stack, launch-stack') { throw 'Clearing pause must restart on the next poll.' }
+    foreach ($mode in @('replug', 'deadline')) {
+        $actions.Clear()
+        $script:turzxForceRestart = $true
+        Invoke-TurzxFailureCircuitBreaker -Reason 'synthetic-test'
+        if ($mode -eq 'replug') { $script:turzxWaitingForPanel = $true }
+        else { $script:testClockMs += 30000 }
+        do { . $poll } while ($false)
+        if (($actions -join ', ') -ne 'stop-stack, launch-stack' -or (Test-Path $pausedPath)) { throw "Failed circuit retry after $mode" }
+    }
+    Write-Host 'PASS nonblocking cooldown, pause cleared, serial reconnect and normal deadline'
 
     $actions.Clear(); $script:turzxStackStartedUtc = [DateTime]::MinValue; $child = Set-TurzxChildHeartbeatStartupWindow -Child $null
     Publish-TestFrame 12
