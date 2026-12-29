@@ -91,12 +91,10 @@ function Get-HS2SecondaryDesktopTopologyDecision {
 
     $targetMonitorDevice = [string]$hs2Monitors[0].DeviceName
     $targetIdentities = @(
-        $MonitorIdentities | Where-Object {
-            [string]$_.DeviceName -ceq $targetMonitorDevice -and
-            [string]$_.MonitorDeviceId -like 'MONITOR\TUR0000\*'
-        }
+        $MonitorIdentities | Where-Object { [string]$_.DeviceName -ceq $targetMonitorDevice }
     )
-    if ($targetIdentities.Count -ne 1) {
+    if ($targetIdentities.Count -ne 1 -or
+        [string]$targetIdentities[0].MonitorDeviceId -notlike 'MONITOR\TUR0000\*') {
         return [pscustomobject]@{
             Active = $false
             Reason = "hs2-monitor-identity-unavailable"

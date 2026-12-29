@@ -859,8 +859,7 @@ function Wait-HS2SecondaryDesktopPathActive {
 
     $deadlineUtc = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $consecutiveSamples = 0
-    $lastDecision = $null
-    do {
+    while ($true) {
         $lastDecision = Get-HS2CurrentSecondaryDesktopPathDecision
         if ([bool]$lastDecision.Active) {
             $consecutiveSamples++
@@ -871,10 +870,17 @@ function Wait-HS2SecondaryDesktopPathActive {
         else {
             $consecutiveSamples = 0
         }
+        # Read once after the last wait. A first sighting at timeout is not confirmation.
+        if ([DateTime]::UtcNow -ge $deadlineUtc) {
+            if (-not $lastDecision.Active) { return $lastDecision }
+            return [pscustomobject]@{
+                Active = $false
+                Reason = "hs2-desktop-path-not-stable"
+                TargetMonitorDevice = $null
+            }
+        }
         Start-Sleep -Seconds $PollSeconds
-    } while ([DateTime]::UtcNow -lt $deadlineUtc)
-
-    return $lastDecision
+    }
 }
 
 function Set-HS2VerifiedSecondaryState {
