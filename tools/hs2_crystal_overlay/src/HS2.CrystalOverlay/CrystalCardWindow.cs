@@ -109,6 +109,7 @@ internal sealed class CrystalCardWindow : IDisposable
     private static readonly Color Green = Color.FromArgb(0, 166, 80);
     private const int RightPadding = 40;
     private const int BodyLineHeight = 70;
+    private const int ShortcutWidth = 250;
 
     private sealed record CardText(
         string Title, string Body, int Left = 168, int TitleSize = 63, int BodySize = 56,
@@ -134,7 +135,7 @@ internal sealed class CrystalCardWindow : IDisposable
             case OverlayKind.GameSummary:
                 return new(title, body, 203, 61, 44, Bold: true, GameStart: visual?.Meta);
             case OverlayKind.AiPending:
-                return new(title.Length > 0 ? title : "等你选择", body, 164, 60, 52, Bold: true);
+                return new(title.Length > 0 ? title : "等你选择", body, 154, 48, 42);
             case OverlayKind.DeviceOrNetwork:
                 return new(title, body, BodySize: 48);
             default:
@@ -165,6 +166,7 @@ internal sealed class CrystalCardWindow : IDisposable
 
     private static (int Width, int Height) Measure(Graphics graphics, OverlayRequest request, int limit)
     {
+        if (request.Kind == OverlayKind.AiPending) return (limit, 266);
         if (request.Kind == OverlayKind.PhoneVerificationCode)
         {
             var code = request.Visual?.VerificationCode ?? request.Title;
@@ -236,31 +238,41 @@ internal sealed class CrystalCardWindow : IDisposable
         using var ink = new SolidBrush(Ink);
         var available = width - text.Left - RightPadding;
         var titleWidth = available;
+        var question = request.Kind == OverlayKind.AiPending;
         var game = request.Kind is OverlayKind.GameActive or OverlayKind.GameSummary;
         var lines = game ? [] : Wrap(graphics, text.Body, body, available);
         var visible = Math.Min(NotificationBodyLayout.DefaultVisibleLines, lines.Count);
-        var baseline = game
+        var hint = request.QuestionNumber == 1;
+        var baseline = question ? (visible == 1 && !hint ? height / 2f - 35 : 59 + (height - 218) * .45f) : game
             ? 84 + (height - 192) * .12f
             : visible == 0 ? height / 2f + 22
             : 82 + (height - (visible > 1 ? 266 : 196)) * .38f;
         var progress = MarqueeMotion.NotificationProgress(elapsed);
 
-        if (!string.IsNullOrEmpty(text.Timestamp))
+        if (request.QuestionNumber is { } number)
+        {
+            DrawQuestionShortcut(graphics, number, width - RightPadding, baseline, height - (visible == 1 ? 47 : 19));
+            titleWidth -= ShortcutWidth + 18;
+        }
+        else if (!string.IsNullOrEmpty(text.Timestamp))
         {
             using var time = UiFont(42, true);
             var timeWidth = WidthOf(graphics, text.Timestamp, time);
             DrawAt(graphics, text.Timestamp, time, ink, width - RightPadding - timeWidth, baseline - 1);
             titleWidth -= timeWidth + 32;
         }
-        DrawLine(graphics, text.Title, title, inkTitle, text.Left, baseline, titleWidth, progress);
+        var natural = question ? WidthOf(graphics, text.Title, title) : 0;
+        using var fitted = natural > titleWidth ? UiFont(Math.Max(30, title.Size * titleWidth / natural), true) : null;
+        DrawLine(graphics, text.Title, fitted ?? title, inkTitle, text.Left, baseline, titleWidth, progress);
         if (game)
         {
             DrawGameDetails(graphics, text, body, ink, available, height, progress);
         }
         else if (visible > 0)
         {
-            var layout = NotificationBodyLayout.Create(height, 0, baseline, 17, 7,
-                BodyLineHeight, visible);
+            var layout = question
+                ? NotificationBodyLayout.Create(height, 0, baseline, visible == 1 ? 26 : 13, hint ? 49 : 12, 58, visible)
+                : NotificationBodyLayout.Create(height, 0, baseline, 17, 7, BodyLineHeight, visible);
             var contentHeight = layout.LineHeight * lines.Count;
             HasScrollingText |= layout.ShouldScroll(contentHeight);
             var motion = SmoothHeldProgress(MarqueeMotion.SpeedUpHeldProgress(progress));
@@ -272,10 +284,28 @@ internal sealed class CrystalCardWindow : IDisposable
             for (var i = first; i < Math.Min(first + visible + 1, lines.Count); i++)
             {
                 var center = layout.BodyTop + (i + .5) * layout.LineHeight - offset;
-                DrawAt(graphics, lines[i], body, ink, text.Left, (float)center + body.Size * .41f);
+                DrawAt(graphics, lines[i], body, ink, text.Left, (float)center + body.Size * (question ? .34f : .41f));
             }
             graphics.Restore(state);
         }
+    }
+
+    private static void DrawQuestionShortcut(Graphics graphics, int number, int right, float baseline, int hintBaseline)
+    {
+        var bounds = new RectangleF(right - ShortcutWidth, baseline - 42, ShortcutWidth, 48);
+        using var pill = RoundedRectangle(bounds, 24);
+        using var mint = new SolidBrush(Color.FromArgb(166, 215, 255, 232));
+        using var edge = new Pen(Green, 2);
+        using var label = UiFont(26, true);
+        using var forest = new SolidBrush(Color.FromArgb(0, 85, 48));
+        graphics.FillPath(mint, pill);
+        graphics.DrawPath(edge, pill);
+        DrawCentered(graphics, $"{number} · Ctrl+Win+F{number}", label, forest, bounds);
+        if (number != 1) return;
+        const string hint = "Shift+Win+F3 直达最新题";
+        using var small = UiFont(27);
+        using var gray = new SolidBrush(Color.FromArgb(45, 58, 58));
+        DrawAt(graphics, hint, small, gray, right - WidthOf(graphics, hint, small), hintBaseline);
     }
 
     private void DrawGameDetails(Graphics graphics, CardText text, Font body, Brush ink,

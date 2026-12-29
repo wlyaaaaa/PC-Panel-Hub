@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text;
 using HS2.CrystalOverlay.Core;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -98,6 +100,29 @@ internal sealed class OverlayController : IOverlayPublisher, IDisposable
     {
         lock (sync) scheduler.UpdateQuestions(questions, requested, DateTimeOffset.UtcNow);
         Render();
+    }
+
+    internal async void JumpToQuestion(int? number)
+    {
+        AiPendingQuestion? question;
+        lock (sync) question = scheduler.QuestionForHotkey(number);
+        if (disposed || question?.PagePath == null) return;
+        try
+        {
+            var target = await Task.Run(() => QuestionJump.ResolveAsync(question));
+            if (disposed || target == null) return;
+            // Pass the entire file URI, including its fragment, to the default HTTP browser.
+            var browser = new StringBuilder(1024);
+            var length = (uint)browser.Capacity;
+            const uint isProtocol = 0x1000, executable = 2;
+            if (NativeMethods.AssocQueryString(isProtocol, executable, "http", "open", browser, ref length) != 0)
+            {
+                RuntimeLog.Write("Default browser unavailable.");
+                return;
+            }
+            using var process = Process.Start(new ProcessStartInfo(browser.ToString()) { ArgumentList = { target.AbsoluteUri } });
+        }
+        catch (Exception ex) { RuntimeLog.Write($"Pending jump failed: {ex.GetType().Name}"); }
     }
 
     internal void ClearDismissible()

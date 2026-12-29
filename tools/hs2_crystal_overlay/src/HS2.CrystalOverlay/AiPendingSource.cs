@@ -41,7 +41,7 @@ internal sealed class AiPendingSource(string settingsPath, Action<string> log, F
         var choices = Collect("registry", registry, old => Load(old, registry, default, () => Choices(registry)));
         // Registry answers are authoritative even if a page supplying question text is locked.
         Dictionary<string, string> details = [];
-        foreach (var group in choices.Where(q => q.Page != null).GroupBy(q => q.Page!))
+        foreach (var group in choices.Where(q => q.Page != null && q.Detail.Length == 0).GroupBy(q => q.Page!))
         {
             var texts = Collect("report", group.Key, old => Load(old, group.Key, next[registry].Stamp, () =>
             {
@@ -51,7 +51,7 @@ internal sealed class AiPendingSource(string settingsPath, Action<string> log, F
             foreach (var text in texts) details[text.Id] = text.Detail;
         }
         foreach (var q in choices)
-            all.Add(q.Page == null ? q : q with { Detail = details.GetValueOrDefault(q.Id, "") });
+            all.Add(q.Detail.Length > 0 ? q : q with { Detail = details.GetValueOrDefault(q.Id, "") });
 
         bindings = TryRead("directory", () =>
         {
@@ -75,7 +75,8 @@ internal sealed class AiPendingSource(string settingsPath, Action<string> log, F
         var now = utcNow?.Invoke() ?? DateTimeOffset.UtcNow;
         var current = all.Where(q => q.From <= now && (q.Until == null || q.Until > now))
             .Where(q => q.Detail.Length > 0).OrderByDescending(q => q.At).DistinctBy(q => q.Id)
-            .Select(q => new AiPendingQuestion(q.Id, q.Title, q.Detail, previous?.Contains(q.Id) == false)).ToArray();
+            .Select(q => new AiPendingQuestion(q.Id, q.Title, q.Detail, previous?.Contains(q.Id) == false,
+                q.Page, q.Key)).ToArray();
         previous = current.Select(q => q.Id).ToHashSet();
         return current;
 
@@ -233,7 +234,7 @@ internal sealed class AiPendingSource(string settingsPath, Action<string> log, F
                     if (Set(q.Value, "answered_at") || Set(q.Value, "handled_at")) continue;
                     var text = list.GetValueOrDefault(q.Name) ?? Text(stems, q.Name);
                     var entry = Question(q.Name, text);
-                    active.Add(text.Length == 0 && page.Length > 0 && !page.StartsWith(@"\\")
+                    active.Add(page.Length > 0 && !page.StartsWith(@"\\")
                         ? entry with { Page = page, Key = q.Name } : entry);
                 }
             }
@@ -264,7 +265,7 @@ internal sealed class AiPendingSource(string settingsPath, Action<string> log, F
             var revision = Field(html ??= ReadHtml(page), key, "answer-revision");
             if (revision.Length == 0 || AnswerApplies(meta, question, answer, revision)) continue;
             yield return new($"live:{report}:{key}:{revision}", Text(data, "title"), Text(question, "ask", "title"),
-                Time(question, "added_at") ?? Time(meta, "updated_at") ?? default);
+                Time(question, "added_at") ?? Time(meta, "updated_at") ?? default, Page: page, Key: key);
         }
     }
 

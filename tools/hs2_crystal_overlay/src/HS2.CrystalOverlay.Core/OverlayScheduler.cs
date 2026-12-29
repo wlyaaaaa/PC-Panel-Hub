@@ -30,7 +30,8 @@ public sealed class OverlayScheduler
     private readonly List<OverlayItem> questions = [];
     private DateTimeOffset nextQuestionPage;
     private int questionOffset;
-    private int visibleQuestionCount;
+    private IReadOnlyList<AiPendingQuestion> pending = [];
+    private readonly List<string> numberedQuestions = [];
     private long nextPublishSequence;
 
     public bool Publish(OverlayRequest request, DateTimeOffset now)
@@ -174,6 +175,7 @@ public sealed class OverlayScheduler
     public void UpdateQuestions(
         IReadOnlyList<AiPendingQuestion> current, bool requested, DateTimeOffset now)
     {
+        pending = current;
         UpdateVisibleTimers(now);
         RemoveExpired(now);
         if (requested && current.Count > 0) review.Clear();
@@ -207,10 +209,19 @@ public sealed class OverlayScheduler
         }
     }
 
+    public AiPendingQuestion? QuestionForHotkey(int? number)
+    {
+        if (number is null) return pending.FirstOrDefault();
+        if (number is < 1 or > 3) return null;
+        if (numberedQuestions.Count == 0) return pending.ElementAtOrDefault(number.Value - 1);
+        var id = numberedQuestions.ElementAtOrDefault(number.Value - 1);
+        return pending.FirstOrDefault(q => "ai:" + q.Id == id);
+    }
+
     private void AdvanceQuestions(DateTimeOffset now)
     {
-        if (visibleQuestionCount > 0 && visibleQuestionCount < questions.Count)
-            questionOffset = (questionOffset + visibleQuestionCount) % questions.Count;
+        if (numberedQuestions.Count > 0 && numberedQuestions.Count < questions.Count)
+            questionOffset = (questionOffset + numberedQuestions.Count) % questions.Count;
         nextQuestionPage = now + QuestionPageDuration;
     }
 
@@ -282,13 +293,17 @@ public sealed class OverlayScheduler
             maxVisibleCards,
             maxVisibleNotifications,
             reviewingNotifications: review.Count > 0);
-        visibleQuestionCount = selected.Count(item => item.Request.Kind == OverlayKind.AiPending);
+        numberedQuestions.Clear();
         SetVisibleTimerSelection(
             selected.Select(item => item.Request.EventId),
             now);
-        var visibleCards = selected
-            .Select(item => ProjectVisibleExpiry(item, now))
-            .ToArray();
+        var visibleCards = selected.Select(item =>
+        {
+            var card = ProjectVisibleExpiry(item, now);
+            if (item.Request.Kind != OverlayKind.AiPending || numberedQuestions.Count == 3) return card;
+            numberedQuestions.Add(item.Request.EventId);
+            return card with { Request = item.Request with { QuestionNumber = numberedQuestions.Count } };
+        }).ToArray();
         var cards = visibleCards
             .Where(item => !IsStackedNotification(item.Policy))
             .ToArray();

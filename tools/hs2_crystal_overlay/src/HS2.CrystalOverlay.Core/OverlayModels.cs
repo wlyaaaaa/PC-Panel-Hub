@@ -40,7 +40,8 @@ public enum OverlayLifetime
     WhileActive,
 }
 
-public sealed record AiPendingQuestion(string Id, string Title, string Detail, bool IsNew);
+public sealed record AiPendingQuestion(string Id, string Title, string Detail, bool IsNew,
+    string? PagePath = null, string? QuestionId = null);
 
 public sealed record TypographyScale(
     double TitlePx,
@@ -77,6 +78,7 @@ public sealed record OverlayRequest(
 {
     public DateTimeOffset? PostedAt { get; init; }
     public DateTimeOffset? ValidUntil { get; init; }
+    public int? QuestionNumber { get; init; }
 
     public static OverlayRequest Active(
         string eventId,

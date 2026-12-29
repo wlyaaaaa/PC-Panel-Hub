@@ -33,7 +33,8 @@ internal sealed class GlobalHotkeyCoordinator :
         Action clearDismissible,
         Action toggleGlance,
         Action showQuestions,
-        Action reviewNotifications)
+        Action reviewNotifications,
+        Action<int?> jumpToQuestion)
     {
         this.dispatcher = dispatcher;
         this.clearDismissible = clearDismissible;
@@ -86,21 +87,24 @@ internal sealed class GlobalHotkeyCoordinator :
         RegisterFunctionKey(2, toggleGlance);
         RegisterFunctionKey(3, showQuestions);
         RegisterFunctionKey(4, reviewNotifications);
+        foreach (var (modifier, key, number) in QuestionJump.Hotkeys)
+            RegisterFunctionKey(key, () => jumpToQuestion(number), modifier);
     }
 
-    private void RegisterFunctionKey(int number, Action action)
+    private void RegisterFunctionKey(int number, Action action, HotkeyModifier modifier = HotkeyModifier.None)
     {
-        var id = ClearHotkeyId + number - 1;
+        var id = ClearHotkeyId + number - 1 + 4 * (int)modifier;
+        var prefix = modifier == HotkeyModifier.None ? "" : $"{modifier}+";
         var key = KeyF1 + (uint)(number - 1);
-        if (NativeMethods.RegisterHotKey(Handle, id, ModWin | ModNoRepeat, key))
+        if (NativeMethods.RegisterHotKey(Handle, id, ModWin | ModNoRepeat | (uint)modifier, key))
         {
             registered[id] = action;
-            RuntimeLog.Write($"Global hotkey Win+F{number} registered.");
+            RuntimeLog.Write($"Global hotkey {prefix}Win+F{number} registered.");
         }
         else
         {
             RuntimeLog.Write(
-                $"Global hotkey Win+F{number} unavailable: {Marshal.GetLastWin32Error()}.");
+                $"Global hotkey {prefix}Win+F{number} unavailable: {Marshal.GetLastWin32Error()}.");
         }
     }
 

@@ -5,6 +5,10 @@ namespace HS2_CrystalOverlay;
 
 internal static class NativeMethods
 {
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    internal static extern int AssocQueryString(uint flags, uint query, string association, string verb,
+        StringBuilder output, ref uint length);
+
     internal const int WhKeyboardLl = 13;
     internal const int WmKeyDown = 0x0100;
     internal const int WmKeyUp = 0x0101;

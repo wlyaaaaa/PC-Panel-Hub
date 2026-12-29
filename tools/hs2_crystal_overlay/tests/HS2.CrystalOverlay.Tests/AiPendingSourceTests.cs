@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HS2.CrystalOverlay.Core;
 using HS2_CrystalOverlay;
 
 namespace HS2.CrystalOverlay.Tests;
@@ -131,7 +132,9 @@ public sealed class AiPendingSourceTests : IDisposable
         }));
         Register("one", "two");
         Write("one.html", """<div data-q="q" data-ask="original">""");
-        Assert.Equal("original", Assert.Single(source.Read()).Detail);
+        var original = Assert.Single(source.Read());
+        Assert.Equal("original", original.Detail);
+        Assert.Equal((FilePath("one.html"), "q"), (original.PagePath, original.QuestionId));
         Write("one.html", """<div data-q="q" data-ask="incomplete>""");
         Write("two.html", """<div data-q="q" data-ask="new">""");
         var questions = source.Read();
@@ -141,5 +144,73 @@ public sealed class AiPendingSourceTests : IDisposable
         Assert.Equal("original", Assert.Single(source.Read()).Detail);
         Register();
         Assert.Empty(source.Read());
+    }
+
+    [Fact]
+    public void BothLiveAndRegistryQuestionsKeepPageAndKeyWithoutReloadingSuppliedText()
+    {
+        Page("live", "question-1");
+        Write("registry.json", JsonSerializer.Serialize(new
+        {
+            items = new[] { new {
+                id = "entry", source = "report-page", status = "pending", who = "user", owner_kind = "choose",
+                report_path = FilePath("regular.html"), report = new { questions = new { second = new { } } },
+                questions = new[] { new { id = "second", text = "supplied" } }
+            } }
+        }));
+        var questions = source.Read();
+        Assert.Contains(questions, q => q.PagePath == FilePath("live.html") && q.QuestionId == "question-1");
+        Assert.Contains(questions, q => q.PagePath == FilePath("regular.html") && q.QuestionId == "second"
+            && q.Detail == "supplied");
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public async Task PreviewMustBeReachableAndLocalAndKeepsQueryWithOneEncodedAnchor()
+    {
+        Page("a", "q");
+        var question = Assert.Single(source.Read()) with { QuestionId = "第 2#题" };
+        var anchor = "#q-" + Uri.EscapeDataString(question.QuestionId);
+        var fallback = new Uri(FilePath("a.html")).AbsoluteUri + anchor;
+        async Task<string?> Target() => (await QuestionJump.ResolveAsync(question))?.AbsoluteUri;
+        Assert.Equal(fallback, await Target());
+        Write("a.files/preview.json", "{");
+        Assert.Equal(fallback, await Target());
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        foreach (var bad in new[] { "https://127.0.0.1", "http://localhost", "http://127.0.0.1:80@elsewhere.invalid",
+                     "http://127.0.0.1:80@127.0.0.1", "http://elsewhere.invalid" })
+        {
+            Write("a.files/preview.json", JsonSerializer.Serialize(new { url = $"{bad}:{port}/a.html" }));
+            Assert.Equal(fallback, await Target());
+        }
+        var local = $"http://127.0.0.1:{port}/a.html?mode=1";
+        Write("a.files/preview.json", JsonSerializer.Serialize(new { url = local + "#old" }));
+        Assert.Equal(local + anchor, await Target());
+        listener.Stop();
+        Assert.Equal(fallback, await Target());
+        File.Delete(FilePath("a.html"));
+        Assert.Null(await Target());
+    }
+
+    [Fact]
+    public async Task OnlyExistingLocalHtmlCanBeOpenedAndChatIsInert()
+    {
+        var chat = new AiPendingQuestion("chat", "chat", "text", true);
+        Assert.Null(await QuestionJump.ResolveAsync(chat));
+        Write("name #1.html", "test");
+        Write("name.html.exe", "test");
+        var page = FilePath("name #1.html");
+        Assert.Null(await QuestionJump.ResolveAsync(chat with { PagePath = page }));
+        var q = chat with { PagePath = page, QuestionId = "one" };
+        var uri = await QuestionJump.ResolveAsync(q);
+        Assert.NotNull(uri);
+        Assert.True(uri.IsFile);
+        Assert.Equal(page, uri.LocalPath);
+        Assert.Equal("#q-one", uri.Fragment);
+        foreach (var bad in new[] { FilePath("name.html.exe"), "name.html", "https://example.org/x.html",
+                    @"\\remote\folder\name.html", page + "\0.html", "file:///C:/item.html" })
+            Assert.Null(await QuestionJump.ResolveAsync(q with { PagePath = bad }));
     }
 }

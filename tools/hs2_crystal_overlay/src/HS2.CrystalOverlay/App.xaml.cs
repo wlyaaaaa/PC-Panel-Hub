@@ -81,7 +81,8 @@ public partial class App : Application
             {
                 questionsRequestedUntil = default;
                 controller.ReviewNotifications();
-            });
+            },
+            controller.JumpToQuestion);
         pendingTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         pendingTimer.Tick += (_, _) => RefreshQuestions();
         pendingTimer.Start();
