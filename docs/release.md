@@ -58,11 +58,6 @@ private JSON file, or inject both `TURZX_WEATHER_LATITUDE` and
 `name`, `adm2`, `adm1`, `country`,
 `timezone`, and `utc_offset`.
 
-The one-time vendor URL patch helper likewise reads `old_geo`, `new_geo`,
-`old_now`, and `new_now` from the private JSON path named by
-`TURZX_WEATHER_URL_PATCH_CONFIG`; it does not carry account-specific endpoints in
-the public source or echo those URLs on patch failures.
-
 Clean-clone users must provide local stock TURZX runtime files themselves:
 
 - `RJCP.SerialPortStream.dll`
